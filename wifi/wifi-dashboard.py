@@ -16,12 +16,22 @@ Panel jest dostępny tylko lokalnie (127.0.0.1): z samego Pi lub przez tunel SSH
 import argparse
 import json
 import os
+import csv
+import io
 import re
+import signal
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import subprocess
+
+import airodump
+import history
+import recorder
+from airodump import MONITOR_IFACE, MONITOR_SH
 
 PING_TARGET = "1.1.1.1"
 _STATIC = {}  # cache rzeczy, które się nie zmieniają (pasma, firmware)
@@ -33,6 +43,7 @@ LOG_FILES = {
     "hostapd": os.path.join(ROUTER_DIR, "logs", "hostapd.log"),
     "dnsmasq": os.path.join(ROUTER_DIR, "logs", "dnsmasq.log"),
     "panel-start": os.path.join(ROUTER_DIR, "logs", "panel-start.log"),
+    "recorder": os.path.join(history.DATA_DIR, "recorder.log"),
     "hotspot-check": os.path.join(ROUTER_DIR, "logs", "hotspot-check.log"),
 }
 
@@ -543,6 +554,161 @@ def act_drop(iface, mac):
     return _nm_ok(rc, out, err, f"Wyrzucono klienta {mac}.")
 
 
+# ---- tryb monitor (monitor.sh + airodump-ng w tle) ----
+
+CAPTURE = airodump.Capture()
+CAPTURE_LOCK = threading.RLock()  # panel obsługuje żądania w wielu wątkach
+MONITOR_BANDS = {"abg": "wszystkie pasma", "bg": "2,4 GHz", "a": "5 GHz"}
+
+
+def capture_stop():
+    with CAPTURE_LOCK:
+        CAPTURE.stop()
+
+
+def capture_start(band, channel):
+    if channel:
+        if not re.fullmatch(r"[0-9]{1,3}", channel):
+            return {"ok": False, "message": "nieprawidłowy kanał"}
+        opts, label = ["-c", channel], f"kanał {channel}"
+    elif band in MONITOR_BANDS:
+        opts, label = ["--band", band], MONITOR_BANDS[band]
+    else:
+        return {"ok": False, "message": "nieznane pasmo"}
+    with CAPTURE_LOCK:
+        if recorder.read_state():
+            return {"ok": False, "message": "Trwa zapis — najpierw go zakończ."}
+        error = CAPTURE.start(opts, label)
+    return {"ok": not error, "message": error or f"Nasłuch: {label}."}
+
+
+def monitor_status():
+    mode = airodump.iface_mode()
+    rec = recorder.read_state()
+    with CAPTURE_LOCK:
+        directory = rec["dir"] if rec else CAPTURE.dir if CAPTURE.running() else ""
+        label = rec["filter"] if rec else CAPTURE.label
+        aps, clients = airodump.read_capture(directory) if directory else ([], [])
+    for x in (*aps, *clients):
+        x["vendor"], x["random"] = history.vendor(x["mac"])
+    return {"iface": MONITOR_IFACE, "mode": mode, "on": mode == "monitor",
+            "listening": bool(directory), "filter": label, "aps": aps, "clients": clients,
+            # plik stanu bez żywego procesu = zapis przerwany (np. restart Pi)
+            "broken": rec is None and os.path.exists(recorder.STATE_FILE),
+            "rec": rec and {k: rec[k] for k in ("started", "updated", "error")}}
+
+
+def recorder_stop():
+    """Kończy zapis; zwraca False, gdy proces nie chce się zamknąć."""
+    state = recorder.read_state()
+    if state:
+        os.kill(state["pid"], signal.SIGTERM)
+        for _ in range(60):
+            if not airodump.cmdline(state["pid"]):
+                return True
+            time.sleep(0.25)
+        return False
+    if os.path.exists(recorder.STATE_FILE):
+        os.unlink(recorder.STATE_FILE)  # ślad po przerwanym zapisie
+    return True
+
+
+def recorder_start():
+    with CAPTURE_LOCK:
+        if recorder.read_state():
+            return {"ok": True, "message": "Zapis już trwa."}
+        CAPTURE.stop()
+        if airodump.iface_mode() != "monitor":
+            res = run_monitor_sh("start")
+            if not res["ok"]:
+                return res
+        log_path = LOG_FILES["recorder"]
+        with open(log_path, "w") as log:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "recorder.py")],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        for _ in range(24):
+            time.sleep(0.25)
+            if proc.poll() is not None:
+                return {"ok": False, "message": read(log_path) or "Zapis nie wystartował."}
+            state = recorder.read_state()
+            if state and (state["error"] or state["dir"]):
+                return {"ok": not state["error"], "message": state["error"] or "Zapis włączony."}
+    return {"ok": True, "message": "Zapis się uruchamia…"}
+
+
+def run_monitor_sh(action):
+    rc, out, err = run_full(MONITOR_SH, action, timeout=60)
+    done = (f"{MONITOR_IFACE}: tryb monitor włączony." if action == "start"
+            else f"{MONITOR_IFACE}: przywrócono zwykły tryb.")
+    # monitor.sh wypisuje właściwy błąd na końcu, po komunikatach ip/iw
+    return _nm_ok(rc, "", (err or out).splitlines()[-1] if err or out else "", done)
+
+
+def act_monitor(body):
+    action = body.get("action", "")
+    if action == "listen":
+        return capture_start(str(body.get("band") or ""), str(body.get("channel") or ""))
+    if action == "unlisten":
+        capture_stop()
+        return {"ok": True, "message": "Nasłuch zatrzymany."}
+    if action == "record":
+        return recorder_start()
+    if action == "unrecord":
+        ok = recorder_stop()
+        return {"ok": ok, "message": "Zapis zakończony." if ok else "Zapis nie chce się zakończyć."}
+    if action in ("start", "stop"):
+        with CAPTURE_LOCK:
+            CAPTURE.stop()
+            if action == "stop" and not recorder_stop():
+                return {"ok": False, "message": "Zapis nie chce się zakończyć."}
+            return run_monitor_sh(action)
+    return {"ok": False, "message": "nieznana akcja"}
+
+
+# ---- historia urządzeń ----
+
+def history_since(query, now):
+    days = (query.get("days") or ["7"])[0]
+    return now - int(days) * 86400 if re.fullmatch(r"[1-9][0-9]{0,3}", days) else 0
+
+
+def history_csv(since, now):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["MAC", "Nazwa", "Producent", "Sieć", "Od", "Do", "Minuty", "Odczyty", "Pakiety"])
+
+    def stamp(t):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+    def text(v):  # arkusz nie może potraktować nazwy jak formuły
+        return "'" + v if v[:1] in ("=", "+", "-", "@") else v
+
+    with history.connect() as con:
+        for r in con.execute(
+                "SELECT v.*, d.name, n.ssid FROM visits v JOIN devices d USING (mac) "
+                "LEFT JOIN aps n USING (bssid) WHERE v.end >= ? ORDER BY v.start", (since,)):
+            w.writerow([r["mac"], text(r["name"]), history.vendor(r["mac"])[0], text(r["ssid"] or ""),
+                        stamp(r["start"]), stamp(r["end"]), round((r["end"] - r["start"]) / 60, 1),
+                        r["detections"], r["packets"]])
+    return "\ufeff" + out.getvalue()  # BOM: polskie znaki w Excelu
+
+
+def act_history(body):
+    action, mac = body.get("action", ""), str(body.get("mac") or "")
+    with history.connect() as con:
+        if action == "name":
+            ok = history.set_name(con, mac, str(body.get("name") or "").strip()[:60])
+            return {"ok": ok, "message": "Zapisano nazwę." if ok else "Nie ma takiego urządzenia."}
+        if action == "delete":
+            history.delete_device(con, mac)
+            return {"ok": True, "message": f"Usunięto historię {mac}."}
+        if action == "clear":
+            history.clear(con)
+            return {"ok": True, "message": "Usunięto całą historię."}
+    return {"ok": False, "message": "nieznana akcja"}
+
+
 def collect():
     wifis = wifi_interfaces()
     eths = eth_interfaces()
@@ -560,6 +726,7 @@ def collect():
         "reg": first(r"country\s+(\w\w)", run("iw", "reg", "get")),
         "interfaces": data,
         "router": router_status(),
+        "monitor": monitor_status(),
         "saved": saved_networks(),
     }
 
@@ -670,7 +837,7 @@ PAGE = r"""<!DOCTYPE html>
   table { width:100%; border-collapse:collapse; font-size:14px; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--panel2); }
   th { color:var(--muted); font-weight:500; font-size:12.5px; }
-  td.sig { font-variant-numeric:tabular-nums; }
+  td.sig { font-variant-numeric:tabular-nums; white-space:nowrap; }
   tr.inuse td { color:var(--accent); }
   .empty { color:var(--muted); padding:30px; text-align:center; }
   .logbox { background:#0b1120; border:1px solid var(--line); border-radius:11px;
@@ -681,6 +848,10 @@ PAGE = r"""<!DOCTYPE html>
   .stations .st { font-family:ui-monospace,monospace; font-size:13px; padding:4px 0;
                   display:flex; justify-content:space-between; border-top:1px solid var(--panel2); }
   code { color:var(--accent); }
+  .hgrid { display:grid; grid-template-columns:48px repeat(24,1fr); gap:2px; align-items:center; }
+  .hg { height:18px; border-radius:3px; background:var(--panel2); }
+  .hg.off { background:repeating-linear-gradient(135deg,var(--line) 0 2px,transparent 2px 6px); }
+  .hl { font-size:12px; color:var(--muted); } .hh { font-size:11px; color:var(--muted); text-align:center; }
   .muted { color:var(--muted); }
   .cardbar { display:flex; justify-content:flex-end; gap:8px; margin-top:14px;
              padding-top:12px; border-top:1px solid var(--panel2); }
@@ -722,7 +893,11 @@ const history = {};        // iface -> [signal_val, ...]
 const rateState = {};      // iface -> {rx, tx, t}
 const HIST_MAX = 30;
 
-function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+// Także cudzysłowy: nazwy sieci (z eteru, więc niezaufane) trafiają do atrybutów HTML.
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 function passCell(p){
   return showPass ? `<span class="pass">${esc(p)}</span>`
@@ -849,6 +1024,7 @@ function card(d){
   return `<div class="card">
     <h2>${esc(d.iface)}
       <span class="badge ${up?'up':'down'}">${up?'UP':esc(d.state)}</span>
+      ${d.type==="monitor"?'<span class="badge blk">monitor</span>':''}
       ${blocked?'<span class="badge blk">⚠ zablokowana</span>':''}</h2>
     <div class="sub">${esc(d.card)} · <code>${esc(d.driver)}</code></div>
     ${sig}
@@ -876,7 +1052,7 @@ function card(d){
 
 let logName = "hostapd", logText = "";
 const LOGS = [["hostapd","Hostapd (AP)"], ["dnsmasq","dnsmasq (DHCP/DNS)"],
-              ["panel-start","Start z panelu"], ["hotspot-check","Autostart"]];
+              ["panel-start","Start z panelu"], ["recorder","Zapis historii"], ["hotspot-check","Autostart"]];
 
 function logsPanel(){
   const buttons = LOGS.map(([k,label]) =>
@@ -932,6 +1108,355 @@ function routerPanel(data){
     `</tbody></table>`;
   return `<div class="grid">${statusCard}</div>
     <h3 style="margin:22px 0 10px;font-size:15px;">Podłączeni klienci</h3>${clients}`;
+}
+
+function fmtDur(s){
+  if (s === null || s === undefined) return "–";
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + " s";
+  const m = Math.round(s/60);
+  if (m < 60) return m + " min";
+  const h = Math.floor(m/60);
+  if (h < 48) return h + " h" + (m%60 ? " " + m%60 + " min" : "");
+  return Math.floor(h/24) + " dni" + (h%24 ? " " + h%24 + " h" : "");
+}
+
+function monitorPanel(data){
+  const m = data.monitor || {}, rec = m.rec, now = data.ts;
+  const bands = [["abg","Wszystkie"], ["bg","2,4 GHz"], ["a","5 GHz"]].map(([b,label]) =>
+    `<button class="btn-sm" data-act="monitor-listen" data-band="${b}">${label}</button>`).join("");
+  const head = `<div class="grid"><div class="card">
+    <h2>👂 Tryb monitor
+      <span class="badge ${m.on?'up':'down'}">${m.on?'WŁĄCZONY':'wyłączony'}</span></h2>
+    <div class="sub">Podgląd ruchu w okolicy na ${esc(m.iface||'-')}</div>
+    ${row("Tryb karty", m.mode || "brak karty")}
+    ${row("Nasłuch", m.listening ? m.filter : "zatrzymany", m.listening?'good':'')}
+    ${rec ? row("Zapis", "● trwa " + fmtDur(now - rec.started), "good") : row("Zapis", "wyłączony")}
+    ${rec ? row("Ostatni zapis danych", rec.updated ? fmtDur(now - rec.updated) + " temu" : "czekam na pierwszy odczyt") : ""}
+    ${rec && rec.error ? row("Problem", rec.error, "bad") : ""}
+    ${m.broken ? row("Uwaga", "poprzedni zapis został przerwany", "bad") : ""}
+    <div class="cardbar">
+      ${rec ? `<button class="btn-sm" data-act="unrecord">■ Zakończ zapis</button>`
+            : `<button class="btn-sm" data-act="record" ${m.mode?'':'disabled'}>● Zapis</button>`}
+    </div>
+    ${m.on && !rec ? `<div class="cardbar" style="flex-wrap:wrap"><span class="muted">Słuchaj:</span>${bands}</div>` : ""}
+    <div class="cardbar">
+      ${m.listening && !rec ? `<button class="btn-sm" data-act="monitor-unlisten">Zatrzymaj nasłuch</button>` : ""}
+      ${m.on ? `<button class="btn-sm" data-act="monitor-stop">Przywróć zwykły tryb</button>`
+             : `<button class="btn-sm" data-act="monitor-start" data-if="${esc(m.iface)}"
+                 ${m.mode?'':'disabled'}>Włącz tryb monitor</button>`}
+    </div></div></div>`;
+  if (!m.listening) return head + `<div class="empty">${m.on
+      ? (rec ? "Uruchamiam nasłuch…" : "Wybierz pasmo, aby zacząć nasłuch.") : "Najpierw włącz tryb monitor."}</div>`;
+
+  return head + apTree(m, rec);
+}
+
+// Sieci z rozwijaną listą urządzeń (stan na żywo).
+let apSort = "clients", apDesc = true, apAll = false;
+const apOpen = new Set();
+const AP_COLS = [["ssid","Sieć", a => (a.ssid || "\uffff").toLowerCase()], ["clients","Urządzenia", a => a.clients],
+  ["signal","Sygnał", a => a.signal === null ? -999 : a.signal], ["chan","Kanał", a => a.chan || 0],
+  ["security","Zabezpieczenia", a => a.security], ["data","Dane", a => a.data],
+  ["age","Widziano", a => a.age === null ? -1e9 : -a.age]];
+
+function apTree(m, rec){
+  const dbm = v => v === null ? "-" : `<span style="color:${sigColor(v)}">${v} dBm</span>`;
+  const ago = v => v === null ? "-" : fmtDur(v) + " temu";
+  const who = x => `${esc(x.mac)}<span class="muted">${x.random ? " · losowy MAC" : x.vendor ? " · " + esc(x.vendor) : ""}</span>`;
+  const key = AP_COLS.find(c => c[0] === apSort)[2];
+  const aps = [...m.aps].sort((a,b) => {
+    const x = key(a), y = key(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * (apDesc ? -1 : 1) || (b.signal||-999) - (a.signal||-999);
+  });
+  const byAp = {};
+  m.clients.forEach(c => (byAp[c.bssid] = byAp[c.bssid] || []).push(c));
+  const known = new Set(aps.map(a => a.mac));
+  const loose = m.clients.filter(c => !known.has(c.bssid));
+  const h3 = t => `<h3 style="margin:22px 0 10px;font-size:15px;">${t}</h3>`;
+
+  const rows = aps.map(a => {
+    const list = byAp[a.mac] || [], open = list.length && (apAll || apOpen.has(a.mac));
+    return `<tr ${list.length ? `data-ap="${esc(a.mac)}" style="cursor:pointer"` : ""}>
+      <td>${list.length ? (open ? "▾ " : "▸ ") : ""}${a.ssid ? esc(a.ssid) : '<span class="muted">(ukryta)</span>'}
+        <div style="font-size:12px">${who(a)}</div></td>
+      <td>${list.length || ""}</td><td class="sig">${dbm(a.signal)}</td>
+      <td>${a.chan && rec ? a.chan : a.chan ? `<button class="btn-sm" data-act="monitor-listen" data-channel="${a.chan}"
+        title="Słuchaj tylko tego kanału">${a.chan}</button>` : "-"}</td>
+      <td>${esc(a.security)}</td><td>${a.data}</td><td>${ago(a.age)}</td></tr>` +
+      (open ? list.map(c => `<tr style="background:var(--panel);font-size:13px"><td colspan="2" style="padding-left:34px">${who(c)}</td>
+        <td class="sig">${dbm(c.signal)}</td><td colspan="3" class="muted">${c.packets} pakietów</td>
+        <td>${ago(c.age)}</td></tr>`).join("") : "");
+  }).join("");
+
+  return `<div class="toolbar" style="margin-top:22px"><b style="margin-right:auto;font-size:15px">Sieci (${aps.length})
+      i ich urządzenia (${m.clients.length - loose.length})</b>
+      <button data-apall>${apAll ? "Zwiń wszystkie" : "Rozwiń wszystkie"}</button></div>` +
+    (aps.length ? `<div style="overflow-x:auto"><table><thead><tr>${AP_COLS.map(c =>
+        `<th data-apsort="${c[0]}" style="cursor:pointer;white-space:nowrap" title="Sortuj">${c[1]}${
+          c[0] === apSort ? (apDesc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<div class="empty">Zbieram dane…</div>`) +
+    (loose.length ? h3(`Urządzenia bez rozpoznanej sieci (${loose.length})`) + `<table><thead><tr><th>Urządzenie</th>
+      <th>Sygnał</th><th>Pakiety</th><th>Szuka sieci</th><th>Widziano</th></tr></thead><tbody>` +
+      loose.map(c => `<tr><td>${who(c)}</td><td class="sig">${dbm(c.signal)}</td><td>${c.packets}</td>
+        <td>${esc(c.probes)}</td><td>${ago(c.age)}</td></tr>`).join("") + `</tbody></table>` : "");
+}
+
+// ---- historia ----
+let hist = null, histDays = "7", histMac = null, histDev = null, histLoaded = 0, histError = false;
+let histSort = "status", histDesc = true;
+const HIST_COLS = [
+  ["name","Urządzenie", d => (d.name || "\uffff" + d.mac).toLowerCase()],
+  ["status","Widziano", d => (d.now ? 1e12 : 0) + d.last],
+  ["ssid","Sieć", d => d.ssid.toLowerCase()],
+  ["visits","Wizyty", d => d.visits, "Nowa wizyta zaczyna się po 10 min ciszy"],
+  ["per_day","Na dzień", d => d.per_day, "Wizyty na dzień, w którym trwał nasłuch"],
+  ["stay_avg","Śr. pobyt", d => d.stay_avg],
+  ["stay_max","Najdł. pobyt", d => d.stay_max],
+  ["gap_avg","Śr. przerwa", d => d.gap_avg, "Tylko przerwy, podczas których cały czas trwał nasłuch"],
+  ["gap_max","Najdł. przerwa", d => d.gap_max, "Tylko przerwy, podczas których cały czas trwał nasłuch"],
+  ["share","Obecność", d => d.share, "Część czasu nasłuchu, w której urządzenie było w sieci"],
+  ["sig_avg","Śr. sygnał", d => d.sig_avg]];
+const fmtTime = t => new Date(t*1000).toLocaleString("pl-PL",
+  {day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
+const num1 = v => v === null ? "–" : v.toFixed(1).replace(".", ",");
+const title3 = t => `<h3 style="margin:22px 0 10px;font-size:15px;">${t}</h3>`;
+
+function histTable(){
+  const col = HIST_COLS.find(c => c[0] === histSort);
+  const cmp = (a,b) => {
+    const x = col[2](a), y = col[2](b);
+    if (x === null || y === null) return (x === null) - (y === null);   // braki zawsze na końcu
+    return (x < y ? -1 : x > y ? 1 : 0) * (histDesc ? -1 : 1);
+  };
+  // nienazwane (potencjalnie obce) zawsze nad nazwanymi
+  const devs = [...hist.devices].sort((a,b) => (!!a.name - !!b.name) || cmp(a,b));
+  return `<div style="overflow-x:auto"><table><thead><tr>` + HIST_COLS.map(c =>
+      `<th data-hsort="${c[0]}" style="cursor:pointer;white-space:nowrap" title="${esc(c[3]||'Sortuj')}">${c[1]}${
+        c[0]===histSort ? (histDesc?" ↓":" ↑") : ""}</th>`).join("") + `</tr></thead><tbody>` +
+    devs.map(d => `<tr data-hmac="${esc(d.mac)}" style="cursor:pointer;${d.mac===histMac?'background:var(--panel2)':''}">
+      <td>${d.name ? esc(d.name) : ""}
+        <div class="muted" style="font-size:12px">${esc(d.mac)}${
+          d.random ? " · losowy MAC" : d.vendor ? " · " + esc(d.vendor) : ""}</div></td>
+      <td style="white-space:nowrap">${d.now ? '<span class="badge up">● teraz</span>' : fmtTime(d.last)}</td>
+      <td>${esc(d.ssid)}</td><td>${d.visits}</td><td>${num1(d.per_day)}</td>
+      <td>${fmtDur(d.stay_avg)}</td><td>${fmtDur(d.stay_max)}</td>
+      <td>${fmtDur(d.gap_avg)}</td><td>${fmtDur(d.gap_max)}</td>
+      <td>${d.share === null ? "–" : Math.round(d.share*100) + "%"}</td>
+      <td class="sig">${d.sig_avg === null ? "–" : Math.round(d.sig_avg) + " dBm"}</td></tr>`).join("") +
+    `</tbody></table></div>`;
+}
+
+// Sieci z historii w układzie podglądu, każdą można rozwinąć na jej urządzenia.
+let histAp = null, histApData = null, hapSort = "devs", hapDesc = true;
+// Filtry wyświetlania (zapis zostaje pełny): min. najmocniejszy sygnał i min. liczba godzin słyszenia.
+let apFilterSig = -100, apFilterHours = 0;
+function netVisible(a){
+  return (apFilterSig <= -100 || (a.signal_max !== null && a.signal_max >= apFilterSig))
+      && a.hours >= apFilterHours;
+}
+function updateNetFilterLabels(){
+  const sig = document.getElementById("netsiglab");
+  if (sig) sig.textContent = apFilterSig <= -100 ? "wszystkie" : "od " + apFilterSig + " dBm";
+  const hrs = document.getElementById("nethrslab");
+  if (hrs) hrs.textContent = apFilterHours <= 0 ? "wszystkie" : "≥ " + apFilterHours + " godz.";
+  const cnt = document.getElementById("netcount");
+  if (cnt && hist && hist.aps)
+    cnt.textContent = hist.aps.filter(netVisible).length + " z " + hist.aps.length;
+}
+const HAP_COLS = [["ssid","Sieć", a => (a.ssid || "\uffff").toLowerCase()],
+  ["devs","Urządzenia", a => a.devs.length],
+  ["signal","Śr. sygnał", a => a.signal === null ? -999 : a.signal], ["channel","Kanał", a => a.channel || 0],
+  ["security","Zabezpieczenia", a => a.security], ["first_seen","Pierwszy raz", a => a.first_seen],
+  ["last_seen","Ostatni raz", a => a.last_seen]];
+
+function histNetworks(){
+  if (!hist.aps.length) return "";
+  const dbm = v => v === null ? "–" : `<span style="color:${sigColor(v)}">${Math.round(v)} dBm</span>`;
+  const all = hist.aps.map(a => ({...a, devs: hist.devices.filter(d => d.bssid === a.bssid)}));
+  const hmax = Math.min(48, Math.max(6, ...all.map(a => a.hours)));
+  apFilterHours = Math.min(apFilterHours, hmax);   // próg nie może przekraczać zakresu suwaka
+  const shown = all.filter(netVisible).length;
+  const sigLab = apFilterSig <= -100 ? "wszystkie" : "od " + apFilterSig + " dBm";
+  const hrsLab = apFilterHours <= 0 ? "wszystkie" : "≥ " + apFilterHours + " godz.";
+  const controls = `<div class="toolbar" style="gap:20px;flex-wrap:wrap;justify-content:flex-start">
+    <label class="muted" style="display:flex;align-items:center;gap:8px">Siła sygnału (min.)
+      <input type="range" data-netsig min="-100" max="-40" step="5" value="${apFilterSig}">
+      <b id="netsiglab" style="min-width:76px;color:var(--text)">${sigLab}</b></label>
+    <label class="muted" style="display:flex;align-items:center;gap:8px">Słyszane w godzinach (min.)
+      <input type="range" data-nethrs min="0" max="${hmax}" step="1" value="${apFilterHours}">
+      <b id="nethrslab" style="min-width:88px;color:var(--text)">${hrsLab}</b></label>
+    <span class="muted" id="netcount" style="margin-left:auto">${shown} z ${all.length}</span></div>`;
+  return title3("Sieci w okolicy") + controls + `<div id="histnets">${histNetRows(all, dbm)}</div>`;
+}
+
+function histNetRows(all, dbm){
+  const key = HAP_COLS.find(c => c[0] === hapSort)[2];
+  const aps = all.filter(netVisible)
+    .sort((a,b) => { const x = key(a), y = key(b);
+      return (x < y ? -1 : x > y ? 1 : 0) * (hapDesc ? -1 : 1) || (b.signal||-999) - (a.signal||-999); });
+  if (!aps.length) return `<div class="empty">Żadna sieć nie przechodzi filtra — poluzuj suwaki.</div>`;
+  return `<div style="overflow-x:auto"><table><thead><tr>` + HAP_COLS.map(c =>
+      `<th data-hapsort="${c[0]}" style="cursor:pointer;white-space:nowrap" title="${c[3]||'Sortuj'}">${c[1]}${
+        c[0] === hapSort ? (hapDesc ? " ↓" : " ↑") : ""}</th>`).join("") + `</tr></thead><tbody>` +
+    aps.map(a => {
+      const open = a.bssid === histAp;
+      return `<tr data-hap="${esc(a.bssid)}" style="cursor:pointer">
+        <td>${open ? "▾" : "▸"} ${a.ssid ? esc(a.ssid) : '<span class="muted">(ukryta)</span>'}
+          <div class="muted" style="font-size:12px">${esc(a.bssid)}${a.vendor ? " · " + esc(a.vendor) : ""}</div></td>
+        <td>${a.devs.length || ""}</td><td class="sig">${dbm(a.signal)}</td><td>${a.channel || "–"}</td>
+        <td>${esc(a.security)}</td><td style="white-space:nowrap">${fmtTime(a.first_seen)}</td>
+        <td style="white-space:nowrap">${fmtTime(a.last_seen)}</td></tr>` + (!open ? "" :
+        a.devs.map(d => `<tr style="background:var(--panel);font-size:13px"><td colspan="2" style="padding-left:34px">
+            ${d.name ? esc(d.name) + " " : ""}<span class="muted">${esc(d.mac)}${d.random ? " · losowy MAC" : d.vendor ? " · " + esc(d.vendor) : ""}</span></td>
+          <td class="sig">${dbm(d.sig_avg)}</td><td colspan="2" class="muted">śr. pobyt ${fmtDur(d.stay_avg)}</td>
+          <td>${fmtTime(d.first)}</td><td>${d.now ? '<span class="badge up">● teraz</span>' : fmtTime(d.last)}</td></tr>`).join("") +
+        `<tr style="background:var(--panel)"><td colspan="7">${histApData && histApData.bssid === a.bssid
+          ? signalChart(histApData.signal, histApData.signal_step) : '<div class="empty">ładowanie…</div>'}</td></tr>`);
+    }).join("") + `</tbody></table></div>`;
+}
+
+// Godzina × dzień; nasycenie = część nasłuchu z obecnością, kreski = brak nasłuchu.
+function hourGrid(grid){
+  const cell = (here, heard, label) => {
+    if (!heard) return `<i class="hg off" title="${label}: bez nasłuchu"></i>`;
+    const p = Math.min(1, here/heard);
+    return `<i class="hg" title="${label}: ${here ? "obecne przez "+Math.max(1,Math.round(p*100))+"% nasłuchu" : "nieobecne"}"
+      style="${here ? `background:color-mix(in srgb, var(--accent) ${Math.round(25+75*p)}%, var(--panel2))` : ""}"></i>`;
+  };
+  const rows = grid.map(g => `<span class="hl">${g.day.slice(8)}.${g.day.slice(5,7)}</span>` +
+    g.hours.map(([a,b],h) => cell(a, b, `${g.day}, ${h}:00–${h+1}:00`)).join(""));
+  const sum = [...Array(24).keys()].map(h => grid.reduce((s,g) => [s[0]+g.hours[h][0], s[1]+g.hours[h][1]], [0,0]));
+  return `<div class="hgrid"><span></span>${[...Array(24).keys()].map(h => `<span class="hh">${h}</span>`).join("")}
+    ${rows.join("")}<span class="hl"><b>razem</b></span>${sum.map(([a,b],h) => cell(a, b, `Łącznie ${h}:00–${h+1}:00`)).join("")}</div>
+    <div class="muted" style="font-size:12px;margin-top:8px">Im jaśniejszy niebieski, tym dłużej obecne ·
+      <i class="hg" style="display:inline-block;width:14px;vertical-align:middle"></i> nieobecne ·
+      <i class="hg off" style="display:inline-block;width:14px;vertical-align:middle"></i> bez nasłuchu</div>`;
+}
+
+function signalChart(points, step){
+  if (points.length < 2) return `<div class="empty">Za mało pomiarów sygnału.</div>`;
+  const W = 1000, H = 190, L = 44, B = 22, T = 8, t0 = points[0][0], t1 = points[points.length-1][0];
+  const x = t => L + (W-L-8) * (t-t0) / (t1-t0);
+  const y = v => T + (H-T-B) * (Math.min(-20, Math.max(-95, v)) + 20) / -75;
+  const parts = [];                        // przerwa w danych przerywa linię
+  points.forEach((p,i) => {
+    if (!i || p[0] - points[i-1][0] > 2*step) parts.push([]);
+    parts[parts.length-1].push(p);
+  });
+  const grid = [-30,-50,-70,-90].map(v => `<line x1="${L}" x2="${W-8}" y1="${y(v)}" y2="${y(v)}" stroke="var(--panel2)"/>
+    <text x="${L-6}" y="${y(v)+4}" text-anchor="end">${v}</text>`).join("");
+  const body = parts.map(s => {
+    const line = s.map(p => x(p[0]).toFixed(1)+","+y(p[1]).toFixed(1)).join(" ");
+    if (s.length === 1) return `<circle cx="${x(s[0][0])}" cy="${y(s[0][1])}" r="3" fill="var(--accent)"/>`;
+    const band = s.map(p => x(p[0]).toFixed(1)+","+y(p[3]).toFixed(1)).concat(
+      [...s].reverse().map(p => x(p[0]).toFixed(1)+","+y(p[2]).toFixed(1))).join(" ");
+    return `<polygon points="${band}" fill="var(--accent)" opacity=".18"/>
+      <polyline points="${line}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`;
+  }).join("");
+  const w = Math.max(3, (W-L-8)/points.length);
+  const hits = points.map(p => `<rect x="${x(p[0])-w/2}" y="0" width="${w}" height="${H-B}" fill="transparent">
+    <title>${fmtTime(p[0])}: średnio ${Math.round(p[1])} dBm (od ${p[2]} do ${p[3]})</title></rect>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block;font-size:12px" fill="var(--muted)">${grid}${body}
+    <text x="${L}" y="${H-4}">${fmtTime(t0)}</text><text x="${W-8}" y="${H-4}" text-anchor="end">${fmtTime(t1)}</text>${hits}</svg>
+    <div class="muted" style="font-size:12px">Linia: średni sygnał w dBm (bliżej zera = lepiej), pas: najsłabszy–najmocniejszy</div>`;
+}
+
+function columns(values, labels, tip){
+  const max = Math.max(1, ...values.map(v => v || 0));
+  return `<div style="display:flex;gap:2px;align-items:flex-end;height:110px">` + values.map((v,i) =>
+    `<div title="${esc(tip(v,i))}" style="flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;text-align:center">
+      <div style="height:${v ? Math.max(3, 88*v/max) : 0}px;background:var(--accent);border-radius:4px 4px 0 0"></div>
+      <div class="muted" style="font-size:11px;border-top:1px solid var(--line)">${esc(labels[i])}</div></div>`).join("") + `</div>`;
+}
+
+function histDetails(){
+  const d = hist.devices.find(x => x.mac === histMac);
+  if (!d) return "";
+  const name = `data-mac="${esc(d.mac)}" data-name="${esc(d.name)}"`;
+  const head = `<div class="card" style="margin-top:18px"><h2>${esc(d.name || d.mac)}</h2>
+    <div class="sub">${esc(d.mac)} · ${d.random ? "losowy MAC: to samo urządzenie może mieć kilka adresów" : esc(d.vendor || "nieznany producent")}
+      · pierwszy raz ${fmtTime(d.first)}</div>`;
+  const bar = `<div class="cardbar"><button class="btn-sm" data-act="hist-name" ${name}>${d.name?'Zmień nazwę':'Nadaj nazwę'}</button>
+      <button class="btn-sm btn-danger" data-act="hist-delete" ${name}>Usuń historię</button></div></div>`;
+  if (!histDev || histDev.mac !== histMac) return head + `<div class="empty">ładowanie…</div>` + bar;
+  return head + title3("Kiedy jest obecne") + hourGrid(histDev.grid) +
+    title3("Sygnał") + signalChart(histDev.signal, histDev.signal_step) +
+    title3(`Wizyty (${histDev.visit_count})`) + `<div style="max-height:260px;overflow:auto"><table><thead><tr>
+      <th>Od</th><th>Do</th><th>Czas</th><th>Sieć</th><th>Pakiety</th></tr></thead><tbody>` +
+    histDev.visits.map(v => `<tr><td>${fmtTime(v.start)}</td><td>${fmtTime(v.end)}</td>
+      <td>${fmtDur(v.end-v.start)}</td><td>${esc(v.ssid)}</td><td>${v.packets}</td></tr>`).join("") +
+    `</tbody></table></div>` +
+    (histDev.visit_count > histDev.visits.length ? `<div class="muted" style="font-size:12px">Ostatnie ${histDev.visits.length}; wszystkie są w eksporcie CSV.</div>` : "") + bar;
+}
+
+function historyPanel(){
+  const bar = `<div class="toolbar"><span class="muted" style="margin-right:auto">${
+      hist ? "Nasłuch w tym okresie: " + fmtDur(hist.listened) : ""}</span>` +
+    [["1","Dzień"],["7","7 dni"],["30","30 dni"],["all","Wszystko"]].map(([v,l]) =>
+      `<button data-hdays="${v}" style="${v===histDays?'border-color:var(--accent);color:var(--accent)':''}">${l}</button>`).join("") +
+    `<a href="/api/history.csv?days=${histDays}" download><button>Eksport CSV</button></a></div>`;
+  if (!hist) return bar + `<div class="empty">${histError ? "Nie udało się wczytać historii." : "ładowanie…"}</div>`;
+  if (!hist.devices.length && !hist.listened)
+    return bar + `<div class="empty">Brak danych z tego okresu. Zapis włączysz w zakładce Monitor.</div>`;
+  const ch = hist.channels, heard = hist.hours.some(v => v !== null);
+  return bar + (hist.devices.length ? histTable() : `<div class="empty">Na razie żadne urządzenie nie nadawało.</div>`) +
+    histDetails() + histNetworks() +
+    `<div class="grid" style="margin-top:18px">
+      <div class="card"><h2>Okolica: urządzenia</h2><div class="sub">Średnia liczba urządzeń w okolicy o danej godzinie</div>
+        ${heard ? columns(hist.hours, hist.hours.map((_,h) => h%3 ? "\u00a0" : h),
+            (v,h) => `${h}:00–${h+1}:00: ${v === null ? "brak danych" : num1(v)}`)
+          : '<div class="empty">Pierwsze liczby po pełnej godzinie.</div>'}</div>
+      <div class="card"><h2>Okolica: kanały</h2><div class="sub">Ile sieci słychać na kanale (średnio)</div>
+        ${ch.length ? columns(ch.map(c => c.networks), ch.map(c => c.channel),
+            (v,i) => `Kanał ${ch[i].channel}: ${num1(v)} sieci` + (ch[i].signal === null ? "" : `, średni sygnał ${Math.round(ch[i].signal)} dBm`))
+          : '<div class="empty">Pierwsze liczby po pełnej godzinie.</div>'}</div></div>
+    <div class="cardbar"><button class="btn-sm btn-danger" data-act="hist-clear">Usuń całą historię</button></div>`;
+}
+
+async function loadHistory(){
+  histLoaded = Date.now();
+  const days = histDays, mac = histMac, ap = histAp;
+  try {
+    const get = async u => { const r = await fetch(u, {cache:"no-store"}); if (!r.ok) throw r; return r.json(); };
+    const [h, d, a] = await Promise.all([get("/api/history?days=" + days),
+      mac ? get("/api/history/device?days=" + days + "&mac=" + encodeURIComponent(mac)) : null,
+      ap ? get("/api/history/ap?days=" + days + "&bssid=" + encodeURIComponent(ap)) : null]);
+    if (days !== histDays || mac !== histMac || ap !== histAp) return;   // w międzyczasie wybrano co innego
+    hist = h; histDev = d; histApData = a; histError = false;
+  } catch(e) { histError = true; }
+  drawHistory();
+}
+
+function drawHistory(){
+  const box = document.getElementById("history");
+  if (!box) return;
+  box.innerHTML = historyPanel();
+  bindActions(box);
+  box.querySelectorAll("[data-hsort]").forEach(el => el.onclick = () => {
+    histDesc = histSort === el.dataset.hsort ? !histDesc : !["name","ssid"].includes(el.dataset.hsort);
+    histSort = el.dataset.hsort; drawHistory(); });
+  box.querySelectorAll("[data-hapsort]").forEach(el => el.onclick = () => {
+    const k = el.dataset.hapsort;
+    hapDesc = hapSort === k ? !hapDesc : !["ssid","security","channel"].includes(k);
+    hapSort = k; drawHistory(); });
+  box.querySelectorAll("[data-hap]").forEach(el => el.onclick = () => {
+    histAp = histAp === el.dataset.hap ? null : el.dataset.hap; histApData = null; drawHistory(); loadHistory(); });
+  box.querySelectorAll("[data-hdays]").forEach(el => el.onclick = () => {
+    histDays = el.dataset.hdays; histDev = histApData = null; drawHistory(); loadHistory(); });
+  box.querySelectorAll("[data-hmac]").forEach(el => el.onclick = () => {
+    histMac = histMac === el.dataset.hmac ? null : el.dataset.hmac; histDev = null; drawHistory(); loadHistory(); });
+  // suwaki filtra sieci: przeciąganie odświeża liczniki, puszczenie przerysowuje tabelę
+  box.querySelectorAll("[data-netsig]").forEach(el => {
+    el.oninput = () => { apFilterSig = +el.value; updateNetFilterLabels(); };
+    el.onchange = () => { apFilterSig = +el.value; drawHistory(); }; });
+  box.querySelectorAll("[data-nethrs]").forEach(el => {
+    el.oninput = () => { apFilterHours = +el.value; updateNetFilterLabels(); };
+    el.onchange = () => { apFilterHours = +el.value; drawHistory(); }; });
+}
+
+function bindActions(root){
+  root.querySelectorAll("[data-act]").forEach(el => el.onclick = () => handleAction(el));
 }
 
 function savedPanel(saved){
@@ -1047,6 +1572,36 @@ async function handleAction(btn){
     } else if (act === "router-reset") {
       if (!confirm("Zresetować i ponownie uruchomić hotspot?")) return;
       res = await post("/api/router", {action: "reset"});
+    } else if (act === "monitor-start") {
+      if (!confirm("Włączyć tryb monitor? " + btn.dataset.if + " rozłączy się z siecią Wi-Fi.")) return;
+      res = await post("/api/monitor", {action: "start"});
+    } else if (act === "monitor-stop") {
+      showToast("Przywracanie zwykłego trybu…", true);
+      res = await post("/api/monitor", {action: "stop"});
+    } else if (act === "monitor-listen") {
+      res = await post("/api/monitor",
+        {action: "listen", band: btn.dataset.band, channel: btn.dataset.channel});
+    } else if (act === "monitor-unlisten") {
+      res = await post("/api/monitor", {action: "unlisten"});
+    } else if (act === "record") {
+      const m = lastData.monitor;
+      if (!m.on && !confirm("Włączyć zapis? " + m.iface + " przejdzie w tryb monitor i rozłączy się z siecią Wi-Fi.")) return;
+      showToast("Włączam zapis…", true);
+      res = await post("/api/monitor", {action: "record"});
+    } else if (act === "unrecord") {
+      res = await post("/api/monitor", {action: "unrecord"});
+    } else if (act === "hist-name") {
+      const name = prompt("Nazwa urządzenia " + btn.dataset.mac + ":", btn.dataset.name);
+      if (name === null) return;
+      res = await post("/api/history", {action: "name", mac: btn.dataset.mac, name});
+    } else if (act === "hist-delete") {
+      if (!confirm("Usunąć całą historię " + (btn.dataset.name || btn.dataset.mac) + "? Tego nie da się cofnąć.")) return;
+      res = await post("/api/history", {action: "delete", mac: btn.dataset.mac});
+      histMac = null;
+    } else if (act === "hist-clear") {
+      if (!confirm("Usunąć historię i nazwy wszystkich urządzeń? Tego nie da się cofnąć.")) return;
+      res = await post("/api/history", {action: "clear"});
+      histMac = null;
     } else if (act === "drop") {
       if (!confirm("Wyrzucić klienta " + btn.dataset.mac + " z hotspota?")) return;
       res = await post("/api/drop", {iface: btn.dataset.if, mac: btn.dataset.mac});
@@ -1058,6 +1613,7 @@ async function handleAction(btn){
     btn.disabled = false;
     refresh();
     if (active === "scan" && !scanBusy) doScan();
+    if (active === "history") loadHistory();
   }
 }
 
@@ -1069,6 +1625,8 @@ function render(data){
   data.interfaces.forEach(d => tabs.push({id:d.iface, label:d.iface}));
   tabs.push({id:"router", label:"Router" + (data.router && data.router.running ? " ●" : "")});
   tabs.push({id:"scan", label:"Skaner sieci"});
+  tabs.push({id:"monitor", label:"Monitor" + (data.monitor && data.monitor.listening ? " ●" : "")});
+  tabs.push({id:"history", label:"Historia" + (data.monitor && data.monitor.rec ? " ●" : "")});
   tabs.push({id:"logs", label:"Logi"});
   tabs.push({id:"saved", label:"Zapisane sieci"});
   if (!tabs.find(t => t.id === active)) active = "overview";
@@ -1086,6 +1644,8 @@ function render(data){
   });
   views += `<div class="view ${active==='router'?'active':''}">${routerPanel(data)}</div>`;
   views += `<div class="view ${active==='scan'?'active':''}">${scanPanel(data)}</div>`;
+  views += `<div class="view ${active==='monitor'?'active':''}">${monitorPanel(data)}</div>`;
+  views += `<div class="view ${active==='history'?'active':''}" id="history"></div>`;
   views += `<div class="view ${active==='logs'?'active':''}">${logsPanel()}</div>`;
   views += `<div class="view ${active==='saved'?'active':''}">${savedPanel(data.saved)}</div>`;
   document.getElementById("views").innerHTML = views;
@@ -1098,8 +1658,17 @@ function render(data){
     el.onclick = () => { scanIface = el.dataset.if; render(lastData); });
   const sg = document.getElementById("scan-go");
   if (sg) sg.onclick = doScan;
-  document.querySelectorAll("[data-act]").forEach(el =>
-    el.onclick = () => handleAction(el));
+  bindActions(document);
+  document.querySelectorAll("[data-apsort]").forEach(el => el.onclick = () => {
+    apDesc = apSort === el.dataset.apsort ? !apDesc : !["ssid","security","chan"].includes(el.dataset.apsort);
+    apSort = el.dataset.apsort; render(lastData); });
+  document.querySelectorAll("[data-ap]").forEach(el => el.onclick = e => {
+    if (e.target.closest("button")) return;          // przycisk kanału ma własną akcję
+    if (apAll) { apAll = false; lastData.monitor.aps.forEach(a => apOpen.add(a.mac)); }
+    apOpen.delete(el.dataset.ap) || apOpen.add(el.dataset.ap); render(lastData); });
+  document.querySelectorAll("[data-apall]").forEach(el => el.onclick = () => {
+    apAll = !apAll; apOpen.clear(); render(lastData); });
+  if (active === "history") { drawHistory(); if (Date.now() - histLoaded > 5000) loadHistory(); }
   document.querySelectorAll("[data-log]").forEach(el =>
     el.onclick = () => { logName = el.dataset.log; logText = ""; render(lastData); loadLog(); });
   const lr = document.getElementById("log-refresh");
@@ -1115,6 +1684,7 @@ async function refresh(){
     // logi: skok przewijania). Log odświeżamy osobno, bez reset scrolla.
     if (active === "scan") { lastData = data; }
     else if (active === "logs") { lastData = data; loadLog(); }
+    else if (active === "history") { lastData = data; if (Date.now() - histLoaded > 30000) loadHistory(); }
     else render(data);
     document.getElementById("dot").classList.remove("stale");
     document.getElementById("stamp").textContent =
@@ -1142,12 +1712,14 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # klient rozłączył się w trakcie — nic nie logujemy
 
-    def _send(self, body, ctype):
+    def _send(self, body, ctype, headers=None):
         data = body.encode("utf-8")
         try:
             self.send_response(200)
             self.send_header("Content-Type", ctype + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
@@ -1173,6 +1745,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "nieznany log")
                 return
             self._send(json.dumps(read_log(name)), "application/json")
+        elif parsed.path in ("/api/history", "/api/history/device", "/api/history/ap", "/api/history.csv"):
+            q, now = parse_qs(parsed.query), int(time.time())
+            since = history_since(q, now)
+            if parsed.path.endswith(".csv"):
+                self._send(history_csv(since, now), "text/csv",
+                           {"Content-Disposition": 'attachment; filename="historia-wifi.csv"'})
+                return
+            with history.connect() as con:
+                if parsed.path.endswith("device"):
+                    data = history.details(con, (q.get("mac") or [""])[0], since, now)
+                elif parsed.path.endswith("ap"):
+                    data = history.network_signal(con, (q.get("bssid") or [""])[0], since)
+                else:
+                    data = history.overview(con, since, now, recorder.read_state() is not None)
+            self._send(json.dumps(data), "application/json")
         elif parsed.path in ("/", "/index.html"):
             self._send(PAGE, "text/html")
         else:
@@ -1207,6 +1794,10 @@ class Handler(BaseHTTPRequestHandler):
             result = act_forget(ssid)
         elif parsed.path == "/api/router":
             result = act_router(body.get("action", ""))
+        elif parsed.path == "/api/monitor":
+            result = act_monitor(body)
+        elif parsed.path == "/api/history":
+            result = act_history(body)
         elif parsed.path == "/api/drop":
             result = act_drop(iface or "wlan0", body.get("mac", ""))
         else:
@@ -1224,10 +1815,20 @@ def main():
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Panel Wi-Fi: http://{args.host}:{args.port}  (Ctrl+C aby zatrzymać)")
+
+    def on_signal(*_):
+        raise KeyboardInterrupt
+
+    # Także przy kill i zamknięciu terminala trzeba ubić airodump-ng w tle.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, on_signal)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nZatrzymano.")
+    finally:
+        capture_stop()
 
 
 if __name__ == "__main__":
