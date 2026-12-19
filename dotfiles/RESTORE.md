@@ -42,13 +42,11 @@ traci.
 
 ## Aktualizacja kopii (gdy coś zmienisz w konfiguracji)
 
+Jedno polecenie — skrypt sam skopiuje pliki, zrobi commit i push
+(a jeśli nic się nie zmieniło, nie zrobi pustego commita):
+
 ```bash
-cd ~/rpi
-cp ~/.zshrc     dotfiles/zshrc
-cp ~/.gitconfig dotfiles/gitconfig
-cp ~/.bashrc    dotfiles/bashrc
-cp ~/.oh-my-zsh/themes/kali-like.zsh-theme dotfiles/omz-themes/
-git add dotfiles && git commit -m "dotfiles: aktualizacja kopii" && git push
+bash ~/rpi/dotfiles/backup.sh
 ```
 
 > Uwaga: w tej kopii **celowo nie ma** historii poleceń (`~/.zsh_history`) ani
