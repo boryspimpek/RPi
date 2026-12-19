@@ -1,5 +1,7 @@
 #!/bin/bash
 
+source "$(dirname "$(readlink -f "$0")")/wifi-device.sh"
+
 # Kolory
 GREEN="\e[32m"
 RED="\e[31m"
@@ -85,6 +87,8 @@ print_info() {
     GATEWAY=${GATEWAY:-"-"}
 
     echo -e "${CYAN}========== Informacje o połączeniu dla ${IFACE} ==========${RESET}"
+    echo -e "${YELLOW}Karta:           ${RESET}$(wifi_device_name "$IFACE")"
+    echo -e "${YELLOW}Sterownik:       ${RESET}$(wifi_device_driver "$IFACE")"
     echo -e "${YELLOW}SSID:            ${RESET}$SSID"
     echo -e "${YELLOW}Connected to:    ${RESET}$CONNECTED" 
     echo -e "${YELLOW}Frequency:       ${RESET}$FREQ MHz"
@@ -192,7 +196,7 @@ print_interfaces_summary() {
     
     echo -e "${GREEN}✅ Znaleziono ${#interfaces[@]} interfejs(ów) Wi-Fi:${RESET}"
     for iface in "${interfaces[@]}"; do
-        echo "   - $iface"
+        echo "   - $iface: $(wifi_device_name "$iface")"
     done
     echo -e "${CYAN}================================================${RESET}\n"
     return 0

@@ -1,5 +1,7 @@
 #!/bin/bash
 
+source "$(dirname "$(readlink -f "$0")")/wifi-device.sh"
+
 # Zmienna interfejsu
 IFACE="wlan0"
 
@@ -48,6 +50,8 @@ echo "Signal strength:  $SIGNAL"
 echo ""
 
 echo "========== Parametry sieciowe =========="
+echo "Karta:            $(wifi_device_name "$IFACE")"
+echo "Sterownik:        $(wifi_device_driver "$IFACE")"
 echo "Stan interfejsu:  $STATE"
 echo "Tryb pracy:       $TYPE"
 echo "Adres MAC:        $MAC"
