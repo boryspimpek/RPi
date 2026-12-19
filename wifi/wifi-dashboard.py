@@ -527,6 +527,9 @@ def read_log(name, lines=400):
             size = f.tell()
             f.seek(max(0, size - 256 * 1024))  # ostatnie ~256 KB wystarczą
             data = f.read().decode("utf-8", "replace")
+    except PermissionError:
+        # Log roota (np. dnsmasq jako nobody:root) — czytamy przez sudo.
+        data = run("sudo", "tail", "-c", "262144", path)
     except OSError as e:
         return {"name": name, "exists": True, "text": f"(błąd odczytu: {e})"}
     tail = "\n".join(data.splitlines()[-lines:])
