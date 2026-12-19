@@ -804,6 +804,14 @@ PAGE = r"""<!DOCTYPE html>
           padding:18px 20px; }
   .card h2 { margin:0 0 2px; font-size:16px; display:flex; align-items:center; gap:9px;
              flex-wrap:wrap; }
+  .hsec { background:var(--panel); border:1px solid var(--line); border-radius:14px;
+          padding:0 18px 16px; margin:18px 0; overflow:hidden; }
+  .hsec > h3 { font-size:17px; font-weight:650; color:var(--text); margin:0 -18px 14px;
+               padding:15px 18px 12px; border-bottom:1px solid var(--panel2);
+               display:flex; align-items:center; gap:9px; }
+  .hsec > h3 .count { font-size:13px; font-weight:400; color:var(--muted); margin-left:auto; }
+  .tscroll { overflow-x:auto; }
+  .hsec .tscroll { margin:0 -18px; padding:0 18px; }  /* tabela na pelna szerokosc karty, ze scrollem */
   .card .sub { color:var(--muted); font-size:12.5px; margin-bottom:14px; }
   .badge { font-size:11px; padding:2px 8px; border-radius:20px; border:1px solid var(--line);
            color:var(--muted); font-weight:500; }
@@ -1204,6 +1212,7 @@ function apTree(m, rec){
 
 // ---- historia ----
 let hist = null, histDays = "7", histMac = null, histDev = null, histLoaded = 0, histError = false;
+let histVisitsOpen = false;   // czy lista wizyt w szczegółach jest rozwinięta (domyślnie zwinięta)
 let histSort = "status", histDesc = true;
 const HIST_COLS = [
   ["name","Urządzenie", d => (d.name || "\uffff" + d.mac).toLowerCase()],
@@ -1231,7 +1240,7 @@ function histTable(){
   };
   // nienazwane (potencjalnie obce) zawsze nad nazwanymi
   const devs = [...hist.devices].sort((a,b) => (!!a.name - !!b.name) || cmp(a,b));
-  return `<div style="overflow-x:auto"><table><thead><tr>` + HIST_COLS.map(c =>
+  return `<div class="tscroll"><table><thead><tr>` + HIST_COLS.map(c =>
       `<th data-hsort="${c[0]}" style="cursor:pointer;white-space:nowrap" title="${esc(c[3]||'Sortuj')}">${c[1]}${
         c[0]===histSort ? (histDesc?" ↓":" ↑") : ""}</th>`).join("") + `</tr></thead><tbody>` +
     devs.map(d => `<tr data-hmac="${esc(d.mac)}" style="cursor:pointer;${d.mac===histMac?'background:var(--panel2)':''}">
@@ -1243,7 +1252,10 @@ function histTable(){
       <td>${fmtDur(d.stay_avg)}</td><td>${fmtDur(d.stay_max)}</td>
       <td>${fmtDur(d.gap_avg)}</td><td>${fmtDur(d.gap_max)}</td>
       <td>${d.share === null ? "–" : Math.round(d.share*100) + "%"}</td>
-      <td class="sig">${d.sig_avg === null ? "–" : Math.round(d.sig_avg) + " dBm"}</td></tr>`).join("") +
+      <td class="sig">${d.sig_avg === null ? "–" : Math.round(d.sig_avg) + " dBm"}</td></tr>` +
+      (d.mac === histMac
+        ? `<tr><td colspan="${HIST_COLS.length}" style="padding:12px;background:var(--panel2)">${histDetails()}</td></tr>`
+        : "")).join("") +
     `</tbody></table></div>`;
 }
 
@@ -1287,7 +1299,7 @@ function histNetworks(){
       <input type="range" data-nethrs min="0" max="${hmax}" step="1" value="${apFilterHours}">
       <b id="nethrslab" style="min-width:88px;color:var(--text)">${hrsLab}</b></label>
     <span class="muted" id="netcount" style="margin-left:auto">${shown} z ${all.length}</span></div>`;
-  return title3("Sieci w okolicy") + controls + `<div id="histnets">${histNetRows(all, dbm)}</div>`;
+  return controls + `<div id="histnets">${histNetRows(all, dbm)}</div>`;
 }
 
 function histNetRows(all, dbm){
@@ -1296,7 +1308,7 @@ function histNetRows(all, dbm){
     .sort((a,b) => { const x = key(a), y = key(b);
       return (x < y ? -1 : x > y ? 1 : 0) * (hapDesc ? -1 : 1) || (b.signal||-999) - (a.signal||-999); });
   if (!aps.length) return `<div class="empty">Żadna sieć nie przechodzi filtra — poluzuj suwaki.</div>`;
-  return `<div style="overflow-x:auto"><table><thead><tr>` + HAP_COLS.map(c =>
+  return `<div class="tscroll"><table><thead><tr>` + HAP_COLS.map(c =>
       `<th data-hapsort="${c[0]}" style="cursor:pointer;white-space:nowrap" title="${c[3]||'Sortuj'}">${c[1]}${
         c[0] === hapSort ? (hapDesc ? " ↓" : " ↑") : ""}</th>`).join("") + `</tr></thead><tbody>` +
     aps.map(a => {
@@ -1374,20 +1386,22 @@ function histDetails(){
   const d = hist.devices.find(x => x.mac === histMac);
   if (!d) return "";
   const name = `data-mac="${esc(d.mac)}" data-name="${esc(d.name)}"`;
-  const head = `<div class="card" style="margin-top:18px"><h2>${esc(d.name || d.mac)}</h2>
+  const head = `<div class="card" style="margin:0"><h2>${esc(d.name || d.mac)}</h2>
     <div class="sub">${esc(d.mac)} · ${d.random ? "losowy MAC: to samo urządzenie może mieć kilka adresów" : esc(d.vendor || "nieznany producent")}
       · pierwszy raz ${fmtTime(d.first)}</div>`;
-  const bar = `<div class="cardbar"><button class="btn-sm" data-act="hist-name" ${name}>${d.name?'Zmień nazwę':'Nadaj nazwę'}</button>
-      <button class="btn-sm btn-danger" data-act="hist-delete" ${name}>Usuń historię</button></div></div>`;
+  const bar = `<div class="cardbar"><button class="btn-sm btn-danger" data-act="hist-delete" ${name}>Usuń historię</button></div></div>`;
   if (!histDev || histDev.mac !== histMac) return head + `<div class="empty">ładowanie…</div>` + bar;
   return head + title3("Kiedy jest obecne") + hourGrid(histDev.grid) +
     title3("Sygnał") + signalChart(histDev.signal, histDev.signal_step) +
-    title3(`Wizyty (${histDev.visit_count})`) + `<div style="max-height:260px;overflow:auto"><table><thead><tr>
+    `<details id="histvisits" ${histVisitsOpen ? "open" : ""} style="margin-top:16px">
+      <summary style="cursor:pointer;font-size:15px;font-weight:600">Wizyty (${histDev.visit_count})</summary>
+      <div style="max-height:260px;overflow:auto;margin-top:10px"><table><thead><tr>
       <th>Od</th><th>Do</th><th>Czas</th><th>Sieć</th><th>Pakiety</th></tr></thead><tbody>` +
     histDev.visits.map(v => `<tr><td>${fmtTime(v.start)}</td><td>${fmtTime(v.end)}</td>
       <td>${fmtDur(v.end-v.start)}</td><td>${esc(v.ssid)}</td><td>${v.packets}</td></tr>`).join("") +
     `</tbody></table></div>` +
-    (histDev.visit_count > histDev.visits.length ? `<div class="muted" style="font-size:12px">Ostatnie ${histDev.visits.length}; wszystkie są w eksporcie CSV.</div>` : "") + bar;
+    (histDev.visit_count > histDev.visits.length ? `<div class="muted" style="font-size:12px">Ostatnie ${histDev.visits.length}; wszystkie są w eksporcie CSV.</div>` : "") +
+    `</details>` + bar;
 }
 
 function historyPanel(){
@@ -1400,8 +1414,12 @@ function historyPanel(){
   if (!hist.devices.length && !hist.listened)
     return bar + `<div class="empty">Brak danych z tego okresu. Zapis włączysz w zakładce Monitor.</div>`;
   const ch = hist.channels, heard = hist.hours.some(v => v !== null);
-  return bar + (hist.devices.length ? histTable() : `<div class="empty">Na razie żadne urządzenie nie nadawało.</div>`) +
-    histDetails() + histNetworks() +
+  const nets = histNetworks();
+  return bar +
+    (nets ? `<section class="hsec"><h3>📡 Sieci w okolicy</h3>${nets}</section>` : "") +
+    (hist.devices.length
+      ? `<section class="hsec"><h3>📱 Urządzenia<span class="count">${hist.devices.length}</span></h3>${histTable()}</section>`
+      : `<div class="empty">Na razie żadne urządzenie nie nadawało.</div>`) +
     `<div class="grid" style="margin-top:18px">
       <div class="card"><h2>Okolica: urządzenia</h2><div class="sub">Średnia liczba urządzeń w okolicy o danej godzinie</div>
         ${heard ? columns(hist.hours, hist.hours.map((_,h) => h%3 ? "\u00a0" : h),
@@ -1453,6 +1471,8 @@ function drawHistory(){
   box.querySelectorAll("[data-nethrs]").forEach(el => {
     el.oninput = () => { apFilterHours = +el.value; updateNetFilterLabels(); };
     el.onchange = () => { apFilterHours = +el.value; drawHistory(); }; });
+  const vis = box.querySelector("#histvisits");
+  if (vis) vis.ontoggle = () => { histVisitsOpen = vis.open; };
 }
 
 function bindActions(root){
@@ -1590,10 +1610,6 @@ async function handleAction(btn){
       res = await post("/api/monitor", {action: "record"});
     } else if (act === "unrecord") {
       res = await post("/api/monitor", {action: "unrecord"});
-    } else if (act === "hist-name") {
-      const name = prompt("Nazwa urządzenia " + btn.dataset.mac + ":", btn.dataset.name);
-      if (name === null) return;
-      res = await post("/api/history", {action: "name", mac: btn.dataset.mac, name});
     } else if (act === "hist-delete") {
       if (!confirm("Usunąć całą historię " + (btn.dataset.name || btn.dataset.mac) + "? Tego nie da się cofnąć.")) return;
       res = await post("/api/history", {action: "delete", mac: btn.dataset.mac});
