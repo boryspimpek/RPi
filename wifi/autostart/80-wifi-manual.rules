@@ -1,0 +1,7 @@
+# wlan1 i wlan2 (karty USB) nie łączą się same z siecią, tylko na żądanie.
+# NM_UNMANAGED trzyma NetworkManagera z dala od karty, dopóki wifi-manual@
+# nie wyłączy jej autołączenia. Nazwy kart nadaje 10-wifi-name.rules (te same MAC-i).
+ACTION=="remove", GOTO="wifi_manual_end"
+SUBSYSTEM=="net", ATTR{address}=="f0:a7:31:4b:24:73", ENV{NM_UNMANAGED}="1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wifi-manual@wlan1.service"
+SUBSYSTEM=="net", ATTR{address}=="84:16:f9:0e:5d:83", ENV{NM_UNMANAGED}="1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wifi-manual@wlan2.service"
+LABEL="wifi_manual_end"

@@ -63,7 +63,7 @@ start() {
 
 stop() {
     restore || die "nie udało się przywrócić $IFACE"
-    echo "$IFACE: zwykły tryb przywrócony, karta sama połączy się ze znaną siecią."
+    echo "$IFACE: zwykły tryb przywrócony, z siecią połącz ją ręcznie."
 }
 
 show() {

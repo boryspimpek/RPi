@@ -299,29 +299,6 @@ def _nm_ok(rc, out, err, done):
     return {"ok": rc == 0, "message": done if rc == 0 else (msg[0] if msg else "błąd")}
 
 
-def find_saved_psk(ssid):
-    """Szuka zapisanego hasła dla danego SSID we WSZYSTKICH profilach
-    (na Raspberry każda karta ma własny profil, ale hasło zwykle to samo)."""
-    if not have("nmcli"):
-        return ""
-
-    def nm(*args, secret=False):
-        extra = ["--show-secrets"] if secret else []
-        return run("nmcli", "--escape", "no", *extra, *args).rstrip("\n")
-
-    for line in nm("-t", "-f", "UUID,TYPE", "connection", "show").splitlines():
-        uuid, _, kind = line.partition(":")
-        if kind not in ("wifi", "802-11-wireless"):
-            continue
-        if nm("-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid) != ssid:
-            continue
-        psk = nm("-g", "802-11-wireless-security.psk",
-                 "connection", "show", "uuid", uuid, secret=True)
-        if psk and psk not in ("--", "<hidden>"):
-            return psk
-    return ""
-
-
 def find_saved_profile(ssid, iface):
     """UUID najlepszego zapisanego profilu dla SSID (wśród wszystkich kart).
     Preferuje profil przypięty do tej karty, potem nieprzypięty do żadnej."""
@@ -346,27 +323,47 @@ def act_connect(iface, ssid, password):
     if not have("nmcli"):
         return {"ok": False, "message": "nmcli niedostępne"}
 
-    typed = bool(password)
     uuid = find_saved_profile(ssid, iface)
-
-    # Sieć znana i bez nowego hasła: aktywuj istniejący profil na tej karcie.
-    # (Dodawanie hasła do istniejącego profilu przez „dev wifi connect” wywala
-    #  błąd key-mgmt, dlatego tu używamy „con up”.)
-    if uuid and not typed:
-        rc, out, err = run_full("nmcli", "con", "up", "uuid", uuid, "ifname", iface)
+    if uuid:
+        # Sieć znana: zawsze używamy jej jedynego profilu. „dev wifi connect”
+        # potrafi w tej sytuacji założyć duplikat („nazwa 1”, „nazwa 2”...).
+        con = ("connection", "modify", "uuid", uuid)
+        changes = ["connection.interface-name", ""]
+        old_psk = ""
+        if password:
+            old_psk = run("nmcli", "--escape", "no", "--show-secrets",
+                          "-g", "802-11-wireless-security.psk",
+                          "connection", "show", "uuid", uuid).rstrip("\n")
+            changes += ["802-11-wireless-security.key-mgmt",
+                        run("nmcli", "-g", "802-11-wireless-security.key-mgmt",
+                            "connection", "show", "uuid", uuid).strip() or "wpa-psk",
+                        "802-11-wireless-security.psk", password]
+        rc, out, err = run_full("nmcli", *con, *changes)
         if rc == 0:
-            return {"ok": True, "message": f"Połączono {iface} z „{ssid}” (zapisany profil)."}
+            rc, out, err = run_full("nmcli", "--wait", "25",
+                                    "con", "up", "uuid", uuid, "ifname", iface)
+            if rc != 0 and old_psk:
+                # Nowe hasło nie zadziałało: nie psuj zapisanego
+                run_full("nmcli", *con, "802-11-wireless-security.psk", old_psk)
+                return {"ok": False, "need_password": True,
+                        "message": f"Nie udało się połączyć {iface} z „{ssid}” — sprawdź "
+                                   "hasło. Poprzednio zapisane zostało zachowane."}
+    else:
+        cmd = ["nmcli", "dev", "wifi", "connect", ssid, "ifname", iface]
+        if password:
+            cmd += ["password", password]
+        rc, out, err = run_full(*cmd)
+        if rc == 0:
+            # nmcli przypina nowy profil do karty; odepnij, by mogła go użyć każda
+            uuid = find_saved_profile(ssid, iface)
+            if uuid:
+                run_full("nmcli", "connection", "modify", "uuid", uuid,
+                         "connection.interface-name", "")
 
-    # Nowa sieć (lub podano nowe hasło): utwórz/odśwież połączenie.
-    pw = password or find_saved_psk(ssid)
-    cmd = ["nmcli", "dev", "wifi", "connect", ssid, "ifname", iface]
-    if pw:
-        cmd += ["password", pw]
-    rc, out, err = run_full(*cmd)
     res = _nm_ok(rc, out, err, f"Połączono {iface} z „{ssid}”.")
     if not res["ok"] and re.search(r"secret|key-mgmt|802-11-wireless-security|password",
                                    err or "", re.I):
-        res["message"] = ("Ta sieć wymaga hasła, a nie mam go zapisanego — "
+        res["message"] = ("Ta sieć wymaga hasła, a nie mam poprawnego — "
                           "wpisz je w polu i kliknij „Połącz” ponownie.")
         res["need_password"] = True
     return res

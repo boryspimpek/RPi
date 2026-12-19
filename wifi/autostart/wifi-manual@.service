@@ -1,0 +1,11 @@
+[Unit]
+Description=Disable WiFi autoconnect on %i
+After=NetworkManager.service sys-subsystem-net-devices-%i.device
+BindsTo=sys-subsystem-net-devices-%i.device
+# restart NetworkManagera zeruje ustawienie karty, więc uruchom usługę ponownie
+PartOf=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/borys/rpi/wifi/autostart/wifi-manual.sh %i
