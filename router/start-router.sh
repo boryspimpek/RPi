@@ -40,9 +40,10 @@ sudo dnsmasq --conf-file=/home/borys/rpi/router/dnsmasq.conf --log-facility=$LOG
 echo "[*] Restartowanie hostapd z logowaniem..."
 sudo pkill hostapd
 
-echo "[i] Logi hostapd nie będą widoczne tutaj: $LOG_DIR/hostapd.log bo jest jakis problem"
+echo "[i] Logi hostapd zapisywane do: $HOSTAPD_LOG"
 
 echo ""
 echo "============================================================"
 
-sudo hostapd $HOSTAPD_CONF 2>&1 #| awk '{ print strftime(\"[%Y-%m-%d %H:%M:%S]\"), \$0; fflush(); }' | tee $HOSTAPD_LOG"
+# -t = timestampy, -f = zapis logu do pliku (hostapd dalej na pierwszym planie)
+sudo hostapd -t -f "$HOSTAPD_LOG" "$HOSTAPD_CONF"

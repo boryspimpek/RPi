@@ -14,7 +14,7 @@ echo -e "\n🌡️   Temperatura CPU:"
 vcgencmd measure_temp 2>/dev/null || cat /sys/class/thermal/thermal_zone0/temp | awk '{printf "temp=%.1f°C\n", $1/1000}'
 
 echo -e "\n    Logi z hostapd:"
-tail /home/kali/router/logs/hostapd.log
+tail /home/borys/rpi/router/logs/hostapd.log
 
 echo -e "\n📋  Lista dzierżaw DHCP:"
 cat /var/lib/misc/dnsmasq.leases 2>/dev/null || echo "Brak pliku dzierżaw"

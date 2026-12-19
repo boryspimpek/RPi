@@ -25,6 +25,10 @@ import subprocess
 
 PING_TARGET = "1.1.1.1"
 _STATIC = {}  # cache rzeczy, które się nie zmieniają (pasma, firmware)
+ROUTER_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
+IW = "/usr/sbin/iw" if os.path.exists("/usr/sbin/iw") else "iw"
+LEASES = "/var/lib/misc/dnsmasq.leases"
 
 
 def run(*cmd, timeout=10):
@@ -432,6 +436,86 @@ def saved_networks():
     return out
 
 
+# ---- router / hotspot ----
+
+def router_clients(iface):
+    """Łączy dzierżawy DHCP (dnsmasq) z sygnałem z station dump."""
+    leases = {}
+    for line in read(LEASES).splitlines():
+        p = line.split()
+        if len(p) >= 4:
+            leases[p[1].lower()] = {"ip": p[2], "host": "" if p[3] == "*" else p[3]}
+    sig = {}
+    mac = None
+    for line in run(IW, "dev", iface, "station", "dump").splitlines():
+        m = re.match(r"Station\s+(\S+)", line)
+        if m:
+            mac = m.group(1).lower()
+        elif mac and re.search(r"signal:\s*-?\d", line) and "avg" not in line:
+            sig[mac] = first(r"signal:\s*(-?\d+)", line, "-")
+    out = []
+    for mac in sorted(set(leases) | set(sig)):
+        info = leases.get(mac, {})
+        out.append({"mac": mac, "ip": info.get("ip", "-"),
+                    "host": info.get("host") or "-", "signal": sig.get(mac, "-")})
+    return out
+
+
+def router_status():
+    hconf = {}
+    try:
+        with open(os.path.join(ROUTER_DIR, "hostapd.conf")) as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, _, v = line.partition("=")
+                    hconf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    iface = hconf.get("interface", "wlan0")
+    running = bool(run("pgrep", "-x", "hostapd"))
+    ap_ip = first(r"listen-address=(\S+)", read(os.path.join(ROUTER_DIR, "dnsmasq.conf")), "")
+    return {
+        "running": running,
+        "dnsmasq": bool(run("pgrep", "-x", "dnsmasq")),
+        "iface": iface,
+        "ssid": hconf.get("ssid", "-"),
+        "channel": hconf.get("channel", "-"),
+        "passphrase": hconf.get("wpa_passphrase", "-"),
+        "ap_ip": ap_ip or "-",
+        "clients": router_clients(iface) if running else [],
+    }
+
+
+def act_router(action):
+    # start i reset kończą się uruchomieniem hostapd na pierwszym planie,
+    # więc puszczamy je w tle (odłączone od panelu).
+    if action in ("start", "reset"):
+        script = "start-router.sh" if action == "start" else "reset-router.sh"
+        logp = os.path.join(ROUTER_DIR, "logs", "panel-start.log")
+        try:
+            os.makedirs(os.path.dirname(logp), exist_ok=True)
+            logf = open(logp, "a")
+            subprocess.Popen(["sudo", os.path.join(ROUTER_DIR, script)],
+                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as e:
+            return {"ok": False, "message": str(e)}
+        word = "Uruchamianie" if action == "start" else "Resetowanie"
+        return {"ok": True, "message": f"{word} hotspota… (odśwież za chwilę)"}
+    if action == "stop":
+        rc, out, err = run_full("sudo", os.path.join(ROUTER_DIR, "stop-router.sh"), timeout=60)
+        return _nm_ok(rc, out, err, "Router zatrzymany; wlan0 wraca do NetworkManagera.")
+    return {"ok": False, "message": "nieznana akcja"}
+
+
+def act_drop(iface, mac):
+    if not re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac or ""):
+        return {"ok": False, "message": "nieprawidłowy adres MAC"}
+    rc, out, err = run_full("sudo", IW, "dev", iface, "station", "del", mac)
+    return _nm_ok(rc, out, err, f"Wyrzucono klienta {mac}.")
+
+
 def collect():
     wifis = wifi_interfaces()
     eths = eth_interfaces()
@@ -448,6 +532,7 @@ def collect():
         "ts": time.time(),
         "reg": first(r"country\s+(\w\w)", run("iw", "reg", "get")),
         "interfaces": data,
+        "router": router_status(),
         "saved": saved_networks(),
     }
 
@@ -758,6 +843,37 @@ function card(d){
   </div>`;
 }
 
+function routerPanel(data){
+  const r = data.router || {};
+  const on = !!r.running;
+  const statusCard = `<div class="card">
+    <h2>📶 Hotspot
+      <span class="badge ${on?'up':'down'}">${on?'DZIAŁA':'wyłączony'}</span></h2>
+    <div class="sub">Punkt dostępu na ${esc(r.iface||'-')}</div>
+    ${row("SSID", r.ssid)}
+    ${row("Hasło", r.passphrase)}
+    ${row("Kanał", r.channel)}
+    ${row("Adres AP", r.ap_ip)}
+    ${row("DHCP/DNS (dnsmasq)", r.dnsmasq ? "działa" : "nie działa", r.dnsmasq?'good':'bad')}
+    <div class="cardbar">
+      ${on ? `<button class="btn-sm" data-act="router-stop">Zatrzymaj</button>
+              <button class="btn-sm" data-act="router-reset">Reset</button>`
+           : `<button class="btn-sm" data-act="router-start">Uruchom hotspot</button>`}
+    </div></div>`;
+  let clients;
+  if (!on) clients = `<div class="empty">Hotspot wyłączony — brak klientów.</div>`;
+  else if (!r.clients || !r.clients.length) clients = `<div class="empty">Brak podłączonych klientów.</div>`;
+  else clients = `<table><thead><tr><th>MAC</th><th>Nazwa</th><th>IP</th>
+      <th>Sygnał</th><th></th></tr></thead><tbody>` +
+    r.clients.map(c => `<tr><td>${esc(c.mac)}</td><td>${esc(c.host)}</td><td>${esc(c.ip)}</td>
+      <td class="sig">${c.signal==='-'?'-':esc(c.signal)+' dBm'}</td>
+      <td class="act"><button class="btn-sm btn-danger" data-act="drop"
+        data-if="${esc(r.iface)}" data-mac="${esc(c.mac)}">Wyrzuć</button></td></tr>`).join("") +
+    `</tbody></table>`;
+  return `<div class="grid">${statusCard}</div>
+    <h3 style="margin:22px 0 10px;font-size:15px;">Podłączeni klienci</h3>${clients}`;
+}
+
 function savedPanel(saved){
   if (!saved.length) return `<div class="empty">Brak zapisanych sieci Wi-Fi.</div>`;
   const hasPass = saved.some(n => n.passwords.length);
@@ -863,6 +979,17 @@ async function handleAction(btn){
     } else if (act === "forget") {
       if (!confirm("Usunąć zapisaną sieć „" + btn.dataset.ssid + "”? Hasło trzeba będzie wpisać ponownie.")) return;
       res = await post("/api/forget", {ssid: btn.dataset.ssid});
+    } else if (act === "router-start") {
+      if (!confirm("Uruchomić hotspot? wlan0 przestanie być klientem Wi-Fi i stanie się punktem dostępu.")) return;
+      res = await post("/api/router", {action: "start"});
+    } else if (act === "router-stop") {
+      res = await post("/api/router", {action: "stop"});
+    } else if (act === "router-reset") {
+      if (!confirm("Zresetować i ponownie uruchomić hotspot?")) return;
+      res = await post("/api/router", {action: "reset"});
+    } else if (act === "drop") {
+      if (!confirm("Wyrzucić klienta " + btn.dataset.mac + " z hotspota?")) return;
+      res = await post("/api/drop", {iface: btn.dataset.if, mac: btn.dataset.mac});
     }
     if (res) showToast(res.message, res.ok);
   } catch(e) {
@@ -880,6 +1007,7 @@ function render(data){
 
   const tabs = [{id:"overview", label:"Przegląd"}];
   data.interfaces.forEach(d => tabs.push({id:d.iface, label:d.iface}));
+  tabs.push({id:"router", label:"Router" + (data.router && data.router.running ? " ●" : "")});
   tabs.push({id:"scan", label:"Skaner sieci"});
   tabs.push({id:"saved", label:"Zapisane sieci"});
   if (!tabs.find(t => t.id === active)) active = "overview";
@@ -895,6 +1023,7 @@ function render(data){
     views += `<div class="view ${active===d.iface?'active':''}">
       <div class="grid">${card(d)}</div></div>`;
   });
+  views += `<div class="view ${active==='router'?'active':''}">${routerPanel(data)}</div>`;
   views += `<div class="view ${active==='scan'?'active':''}">${scanPanel(data)}</div>`;
   views += `<div class="view ${active==='saved'?'active':''}">${savedPanel(data.saved)}</div>`;
   document.getElementById("views").innerHTML = views;
@@ -988,6 +1117,10 @@ class Handler(BaseHTTPRequestHandler):
             result = act_connect_saved(ssid)
         elif parsed.path == "/api/forget":
             result = act_forget(ssid)
+        elif parsed.path == "/api/router":
+            result = act_router(body.get("action", ""))
+        elif parsed.path == "/api/drop":
+            result = act_drop(iface or "wlan0", body.get("mac", ""))
         else:
             self.send_error(404)
             return
