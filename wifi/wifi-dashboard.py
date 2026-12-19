@@ -1136,13 +1136,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # klient rozłączył się w trakcie — nic nie logujemy
+
     def _send(self, body, ctype):
         data = body.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", ctype + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # Przeglądarka zamknęła połączenie (np. odświeżenie strony) zanim
+            # skończyliśmy wysyłać — nieszkodliwe, ignorujemy.
+            pass
 
     def do_GET(self):
         parsed = urlparse(self.path)
