@@ -29,6 +29,12 @@ ROUTER_DIR = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 IW = "/usr/sbin/iw" if os.path.exists("/usr/sbin/iw") else "iw"
 LEASES = "/var/lib/misc/dnsmasq.leases"
+LOG_FILES = {
+    "hostapd": os.path.join(ROUTER_DIR, "logs", "hostapd.log"),
+    "dnsmasq": os.path.join(ROUTER_DIR, "logs", "dnsmasq.log"),
+    "panel-start": os.path.join(ROUTER_DIR, "logs", "panel-start.log"),
+    "hotspot-check": os.path.join(ROUTER_DIR, "logs", "hotspot-check.log"),
+}
 
 
 def run(*cmd, timeout=10):
@@ -509,6 +515,24 @@ def act_router(action):
     return {"ok": False, "message": "nieznana akcja"}
 
 
+def read_log(name, lines=400):
+    path = LOG_FILES.get(name)
+    if not path:
+        return {"name": name, "exists": False, "text": ""}
+    if not os.path.exists(path):
+        return {"name": name, "exists": False, "text": ""}
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))  # ostatnie ~256 KB wystarczą
+            data = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return {"name": name, "exists": True, "text": f"(błąd odczytu: {e})"}
+    tail = "\n".join(data.splitlines()[-lines:])
+    return {"name": name, "exists": True, "text": tail}
+
+
 def act_drop(iface, mac):
     if not re.match(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", mac or ""):
         return {"ok": False, "message": "nieprawidłowy adres MAC"}
@@ -646,6 +670,10 @@ PAGE = r"""<!DOCTYPE html>
   td.sig { font-variant-numeric:tabular-nums; }
   tr.inuse td { color:var(--accent); }
   .empty { color:var(--muted); padding:30px; text-align:center; }
+  .logbox { background:#0b1120; border:1px solid var(--line); border-radius:11px;
+            padding:14px 16px; margin:0; font-family:ui-monospace,Menlo,Consolas,monospace;
+            font-size:12.5px; line-height:1.5; color:#cbd5e1; height:62vh; overflow:auto;
+            white-space:pre-wrap; word-break:break-all; }
   .stations { margin-top:12px; }
   .stations .st { font-family:ui-monospace,monospace; font-size:13px; padding:4px 0;
                   display:flex; justify-content:space-between; border-top:1px solid var(--panel2); }
@@ -843,6 +871,35 @@ function card(d){
   </div>`;
 }
 
+let logName = "hostapd", logText = "";
+const LOGS = [["hostapd","Hostapd (AP)"], ["dnsmasq","dnsmasq (DHCP/DNS)"],
+              ["panel-start","Start z panelu"], ["hotspot-check","Autostart"]];
+
+function logsPanel(){
+  const buttons = LOGS.map(([k,label]) =>
+    `<button class="scan-if" data-log="${k}"
+      style="${k===logName?'border-color:var(--accent);color:var(--accent)':''}">${esc(label)}</button>`
+  ).join("");
+  return `<div class="toolbar">${buttons}<button id="log-refresh">↻ Odśwież</button></div>
+    <pre id="logbox" class="logbox">${esc(logText) || "ładowanie…"}</pre>`;
+}
+
+async function loadLog(){
+  if (!logName) return;
+  try {
+    const r = await fetch("/api/log?name=" + encodeURIComponent(logName) + "&lines=400",
+                          {cache:"no-store"});
+    const j = await r.json();
+    logText = j.exists ? (j.text || "(log pusty)") : "(plik logu jeszcze nie istnieje)";
+  } catch(e) { logText = "(błąd odczytu logu)"; }
+  const box = document.getElementById("logbox");
+  if (box) {
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.textContent = logText;
+    if (atBottom) box.scrollTop = box.scrollHeight;   // trzymaj się dołu (jak tail -f)
+  }
+}
+
 function routerPanel(data){
   const r = data.router || {};
   const on = !!r.running;
@@ -1009,6 +1066,7 @@ function render(data){
   data.interfaces.forEach(d => tabs.push({id:d.iface, label:d.iface}));
   tabs.push({id:"router", label:"Router" + (data.router && data.router.running ? " ●" : "")});
   tabs.push({id:"scan", label:"Skaner sieci"});
+  tabs.push({id:"logs", label:"Logi"});
   tabs.push({id:"saved", label:"Zapisane sieci"});
   if (!tabs.find(t => t.id === active)) active = "overview";
 
@@ -1025,6 +1083,7 @@ function render(data){
   });
   views += `<div class="view ${active==='router'?'active':''}">${routerPanel(data)}</div>`;
   views += `<div class="view ${active==='scan'?'active':''}">${scanPanel(data)}</div>`;
+  views += `<div class="view ${active==='logs'?'active':''}">${logsPanel()}</div>`;
   views += `<div class="view ${active==='saved'?'active':''}">${savedPanel(data.saved)}</div>`;
   document.getElementById("views").innerHTML = views;
 
@@ -1038,14 +1097,22 @@ function render(data){
   if (sg) sg.onclick = doScan;
   document.querySelectorAll("[data-act]").forEach(el =>
     el.onclick = () => handleAction(el));
+  document.querySelectorAll("[data-log]").forEach(el =>
+    el.onclick = () => { logName = el.dataset.log; logText = ""; render(lastData); loadLog(); });
+  const lr = document.getElementById("log-refresh");
+  if (lr) lr.onclick = loadLog;
+  if (active === "logs") loadLog();
 }
 
 async function refresh(){
   try {
     const r = await fetch("/api/data", {cache:"no-store"});
     const data = await r.json();
-    // Nie przerysowuj skanera pod palcami (mógłby skasować wpisywane hasło).
-    if (active === "scan") lastData = data; else render(data);
+    // Na skanerze/logach nie przerysowuj całości (skaner: hasło pod palcami;
+    // logi: skok przewijania). Log odświeżamy osobno, bez reset scrolla.
+    if (active === "scan") { lastData = data; }
+    else if (active === "logs") { lastData = data; loadLog(); }
+    else render(data);
     document.getElementById("dot").classList.remove("stale");
     document.getElementById("stamp").textContent =
       "zaktualizowano " + new Date().toLocaleTimeString("pl-PL");
@@ -1085,6 +1152,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "nieznany interfejs")
                 return
             self._send(json.dumps(scan(iface)), "application/json")
+        elif parsed.path == "/api/log":
+            q = parse_qs(parsed.query)
+            name = (q.get("name") or [""])[0]
+            if name not in LOG_FILES:
+                self.send_error(400, "nieznany log")
+                return
+            self._send(json.dumps(read_log(name)), "application/json")
         elif parsed.path in ("/", "/index.html"):
             self._send(PAGE, "text/html")
         else:
