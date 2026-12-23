@@ -60,6 +60,17 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(passer["type"], devtype.PHONE)
         self.assertEqual((nothing["type"], nothing["prob"]), (devtype.UNKNOWN, None))
 
+    def test_network_presence(self):
+        def ap(mac, t):
+            return {"mac": mac, "ssid": "x", "chan": 6, "security": "WPA2", "last": t, "signal": -60}
+        steady, car = "AC:22:05:00:00:01", "AC:22:05:00:00:09"
+        with self.db() as con:
+            history.mark_listening(con, T0, T0 + 4 * 3600)      # 4 pełne godziny
+            history.record_aps(con, [ap(steady, T0 + h * 3600 + 10) for h in range(4)] + [ap(car, T0 + 5)])
+            aps = {a["bssid"]: a for a in history.overview(con, 0, T0 + 4 * 3600, False)["aps"]}
+        self.assertEqual((aps[steady]["hours"], aps[steady]["share"]), (4, 1))
+        self.assertEqual((aps[car]["hours"], aps[car]["share"]), (1, 0.25))
+
     def test_snapshot_is_full_copy(self):
         with self.db() as con:
             history.record(con, [reading(T0), reading(T0 + 60)])
@@ -72,6 +83,23 @@ class HistoryTest(unittest.TestCase):
             self.assertEqual(con.execute("SELECT mac, detections FROM visits").fetchall(), [(PHONE, 2)])
         finally:
             con.close()
+
+    def test_router_as_client_is_network_gear(self):
+        router = "16:00:00:00:12:6B"          # router nadaje własną sieć...
+        uplink = "12:00:00:00:12:6B"          # ...i łączy się z inną siecią z wyprowadzonego adresu
+        with self.db() as con:
+            history.record_aps(con, [{"mac": router, "ssid": "Router_5G", "chan": 44,
+                                      "security": "WPA2", "last": T0, "signal": -12}])
+            history.record(con, [reading(T0, mac=uplink), reading(T0 + 60, mac=uplink),
+                                 reading(T0 + 30, mac=STRANGER)])
+            devs = {d["mac"]: d for d in history.devices(con, 0, T0 + 120, True)}
+        self.assertEqual(devs[uplink]["twin"], {"bssid": router, "ssid": "Router_5G"})
+        self.assertEqual(devs[uplink]["kind"]["type"], devtype.NET)
+        self.assertIsNone(devs[STRANGER]["twin"])
+        printer = devtype.guess({"random": False, "vendor": "HP Inc.", "share": 1.0, "visits": 1,
+                                 "bssid": OWN, "stay_max": 7200, "packets": 400}, 7200,
+                                {"bssid": "30:00:00:00:00:86", "ssid": "DIRECT-00-HP Drukarka"})
+        self.assertEqual(printer["type"], devtype.PRINTER)   # Wi-Fi Direct to nie router
 
     def test_rate_skips_single_readings(self):
         with self.db() as con:
@@ -101,10 +129,11 @@ class HistoryTest(unittest.TestCase):
             history.record(con, [reading(t) for t in range(T0 + 5400, T0 + 9001, 300)])  # 23:30-00:30
             grid = history.details(con, PHONE, 0, end)["grid"]
         self.assertEqual([g["day"] for g in grid], ["2026-12-10", "2026-12-11"])
-        self.assertEqual(grid[0]["hours"][23], [1800, 3600])
-        self.assertEqual(grid[1]["hours"][0], [1800, 3600])
-        self.assertEqual(grid[0]["hours"][22], [0, 3600])
-        self.assertEqual(grid[0]["hours"][12], [0, 0])            # bez nasłuchu
+        # [słyszany w przedziałach 5-min, przedziały z nasłuchem, odczyty]
+        self.assertEqual(grid[0]["hours"][23], [6, 12, 6])         # 23:30–23:55
+        self.assertEqual(grid[1]["hours"][0], [7, 12, 7])          # 00:00–00:30
+        self.assertEqual(grid[0]["hours"][22], [0, 12, 0])
+        self.assertEqual(grid[0]["hours"][12], [0, 0, 0])          # bez nasłuchu
 
     def test_records_every_network(self):
         with self.db() as con:

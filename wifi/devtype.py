@@ -45,8 +45,23 @@ VENDORS = [
 ]
 
 
-def guess(d, stayed):
-    """Typ urządzenia z wiersza devices() i łącznego czasu wizyt (s).
+def twin_ap(mac, aps_by_tail):
+    """Sieć nadawana przez ten sam sprzęt co klient `mac` albo None.
+    Router w trybie klienta (most, repeater, WISP) łączy się z adresu wyprowadzonego
+    z własnego BSSID: inne pierwsze bajty (często z bitem „lokalny”), ta sama końcówka,
+    a ostatni bajt najwyżej o kilka różny. aps_by_tail: bajty 4–5 BSSID -> [(bssid, ssid)]."""
+    last = int(mac[-2:], 16)
+    near = [(abs(int(bssid[-2:], 16) - last), bssid, ssid)
+            for bssid, ssid in aps_by_tail.get(mac[6:14], ()) if bssid != mac]
+    near = [n for n in near if n[0] <= 2]
+    if not near:
+        return None
+    _, bssid, ssid = min(near)     # najbliższy adres, np. sieć 5G przy kliencie 5G
+    return {"bssid": bssid, "ssid": ssid}
+
+
+def guess(d, stayed, twin=None):
+    """Typ urządzenia z wiersza devices() i łącznego czasu wizyt (s); twin = wynik twin_ap.
     Zwraca {"type", "prob", "alt", "why"}: alt = druga możliwość, why = wskazówki."""
     score, why = dict.fromkeys(CLASSES, 0.0), []
 
@@ -55,7 +70,15 @@ def guess(d, stayed):
             score[k] += v
         why.append(reason)
 
-    if d["random"]:
+    direct = twin and twin["ssid"].startswith("DIRECT-")
+    if direct:
+        # własna sieć Wi-Fi Direct: drukarka albo TV, nie router; dalej liczy się producent
+        add({PRINTER: 1, MEDIA: 1}, "nadaje też Wi-Fi Direct (%s): drukarka lub TV" % twin["ssid"])
+    if twin and not direct:
+        # „losowy” MAC jest tu adresem wyprowadzonym przez router, więc nie wskazuje na telefon
+        add({NET: 7}, "ten sam sprzęt co sieć %s (%s): router jako klient, most lub repeater"
+            % (twin["ssid"] or "(ukryta)", twin["bssid"]))
+    elif d["random"] and not direct:
         add({PHONE: 3, PC: 1.5}, "losowy MAC (telefony, laptopy)")
     elif d["vendor"]:
         low = d["vendor"].lower()

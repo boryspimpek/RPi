@@ -1299,7 +1299,10 @@ function updateNetFilterLabels(){
 }
 const HAP_COLS = [["ssid","Sieć", a => (a.ssid || "\uffff").toLowerCase()],
   ["devs","Urządzenia", a => a.devs.length],
-  ["signal","Śr. sygnał", a => a.signal === null ? -999 : a.signal], ["channel","Kanał", a => a.channel || 0],
+  ["signal","Śr. sygnał", a => a.signal === null ? -999 : a.signal],
+  ["hours","Słyszana", a => a.hours, "W ilu godzinach sieć była choć raz słyszana; 1 godz. = przelotna (auto, hotspot z telefonu)"],
+  ["share","Obecność", a => a.share === null ? -1 : a.share, "Część godzin z nasłuchem, w których sieć była słyszana"],
+  ["channel","Kanał", a => a.channel || 0],
   ["security","Zabezpieczenia", a => a.security], ["first_seen","Pierwszy raz", a => a.first_seen],
   ["last_seen","Ostatni raz", a => a.last_seen]];
 
@@ -1337,34 +1340,73 @@ function histNetRows(all, dbm){
       return `<tr data-hap="${esc(a.bssid)}" style="cursor:pointer">
         <td>${open ? "▾" : "▸"} ${a.ssid ? esc(a.ssid) : '<span class="muted">(ukryta)</span>'}
           <div class="muted" style="font-size:12px">${esc(a.bssid)}${a.vendor ? " · " + esc(a.vendor) : ""}</div></td>
-        <td>${a.devs.length || ""}</td><td class="sig">${dbm(a.signal)}</td><td>${a.channel || "–"}</td>
+        <td>${a.devs.length || ""}</td><td class="sig">${dbm(a.signal)}</td>
+        <td style="white-space:nowrap">${a.hours ? a.hours + " godz." : "–"}</td>
+        <td>${a.share === null || !a.hours ? "–" : Math.round(a.share*100) + "%"}</td>
+        <td>${a.channel || "–"}</td>
         <td>${esc(a.security)}</td><td style="white-space:nowrap">${fmtTime(a.first_seen)}</td>
         <td style="white-space:nowrap">${fmtTime(a.last_seen)}</td></tr>` + (!open ? "" :
-        `<tr><td colspan="7" style="padding:4px 0 14px 28px;background:var(--panel)">${a.devs.length
+        `<tr><td colspan="${HAP_COLS.length}" style="padding:4px 0 14px 28px;background:var(--panel)">${a.devs.length
           ? devTable(a.devs, "ap") : '<div class="empty">Brak zapisanych klientów tej sieci.</div>'}</td></tr>`);
     }).join("") + `</tbody></table></div>`;
 }
 
-// Godzina × dzień; kolor od niebieskiego (krótko) do czerwonego (cała godzina), kreski = brak nasłuchu.
+// Godzina × dzień z 5-minutowych przedziałów: komórka = [słyszany, z nasłuchem, odczyty].
+// Kolor: w jakiej części przedziałów z nasłuchem urządzenie było słyszane (od niebieskiego
+// do czerwonego, stała skala dla wszystkich urządzeń), kreski = brak nasłuchu.
 const heat = p => `hsl(${Math.round(220 * (1 - p))} 80% 52%)`;
 function hourGrid(grid){
-  const cell = (here, heard, label) => {
+  const sum = [...Array(24).keys()].map(h => grid.reduce(
+    (s,g) => s.map((v,i) => v + g.hours[h][i]), [0,0,0]));
+  const cell = ([seen, heard, reads], label) => {
     if (!heard) return `<i class="hg off" title="${label}: bez nasłuchu"></i>`;
-    const p = Math.min(1, here/heard);
-    return `<i class="hg" title="${label}: ${here ? "obecne przez "+Math.max(1,Math.round(p*100))+"% nasłuchu" : "nieobecne"}"
-      style="${here ? `background:${heat(p)}` : ""}"></i>`;
+    const tip = `${label}: słyszane w ${seen} z ${heard} pięciominutówek, ${reads} odczytów`;
+    return `<i class="hg" title="${tip}" style="${seen ? `background:${heat(Math.min(1, seen / heard))}` : ""}"></i>`;
   };
   const rows = grid.map(g => `<span class="hl">${g.day.slice(8)}.${g.day.slice(5,7)}</span>` +
-    g.hours.map(([a,b],h) => cell(a, b, `${g.day}, ${h}:00–${h+1}:00`)).join(""));
-  const sum = [...Array(24).keys()].map(h => grid.reduce((s,g) => [s[0]+g.hours[h][0], s[1]+g.hours[h][1]], [0,0]));
+    g.hours.map((c,h) => cell(c, `${g.day}, ${h}:00–${h+1}:00`)).join(""));
+  const bar = `<i style="display:inline-block;width:90px;height:10px;border-radius:3px;background:linear-gradient(90deg,${
+    [0, .25, .5, .75, 1].map(heat).join(",")})"></i>`;
   return `<div class="hgrid"><span></span>${[...Array(24).keys()].map(h => `<span class="hh">${h}</span>`).join("")}
-    ${rows.join("")}<span class="hl"><b>razem</b></span>${sum.map(([a,b],h) => cell(a, b, `Łącznie ${h}:00–${h+1}:00`)).join("")}</div>
+    ${rows.join("")}<span class="hl"><b>razem</b></span>${sum.map((c,h) => cell(c, `Łącznie ${h}:00–${h+1}:00`)).join("")}</div>
     <div class="muted" style="font-size:12px;margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-      obecne przez część godziny
-      <i style="display:inline-block;width:90px;height:10px;border-radius:3px;background:linear-gradient(90deg,${
-        [0, .25, .5, .75, 1].map(heat).join(",")})"></i> całą godzinę ·
-      <i class="hg" style="display:inline-block;width:14px;vertical-align:middle"></i> nieobecne ·
+      słyszane rzadko ${bar} w każdej pięciominutówce ·
+      <i class="hg" style="display:inline-block;width:14px;vertical-align:middle"></i> niesłyszane ·
       <i class="hg off" style="display:inline-block;width:14px;vertical-align:middle"></i> bez nasłuchu</div>`;
+}
+
+// Odczyty według pory dnia: 24 słupki w tych samych kolumnach co mapa „Kiedy jest”.
+// Słupek = średnio odczytów na pełną godzinę nasłuchu o tej porze (niepełne godziny przeliczone,
+// kilka dni uśrednione); bez nasłuchu o tej porze – zakreskowane.
+function activityChart(grid){
+  const sum = [...Array(24).keys()].map(h => grid.reduce(
+    (s,g) => s.map((v,i) => v + g.hours[h][i]), [0,0,0]));
+  const days = h => grid.filter(g => g.hours[h][1]).length;
+  const vals = sum.map(([, heard, reads]) => heard ? reads * 12 / heard : null);
+  const top = Math.max(1, ...vals.filter(v => v !== null));
+  const unit = Math.pow(10, Math.floor(Math.log10(top)));
+  const nice = Math.max(1, [.1, .2, .5, 1, 2, 5, 10].map(k => k * unit).find(v => v >= top / 4));
+  const yMax = Math.ceil(top / nice) * nice, pct = v => (100 * v / yMax).toFixed(2) + "%";
+  const ticks = [];
+  for (let v = 0; v <= yMax; v += nice) ticks.push(v);
+  const cols = `display:grid;grid-template-columns:48px repeat(24,1fr);gap:2px`;
+  const lines = ticks.map(v => `<div style="position:absolute;left:0;right:0;bottom:${pct(v)};border-top:1px solid var(--panel2)"></div>`).join("");
+  const labels = ticks.map(v => `<span style="position:absolute;right:6px;bottom:${pct(v)};transform:translateY(50%);font-size:11px" class="muted">${v}</span>`).join("");
+  const bars = vals.map((v,h) => {
+    const [seen, heard, reads] = sum[h], when = `${h}:00–${h+1}:00`;
+    if (v === null) return `<div class="hg off" style="grid-row:1;grid-column:${h+2};height:100%;border-radius:3px" title="${when}: bez nasłuchu"></div>`;
+    const tip = `${when}: ${Math.round(v)} odczytów na godzinę` + (grid.length > 1 ? ` (średnio z ${days(h)} dni)` : "") +
+      `; razem ${reads} odczytów, słyszane w ${seen} z ${heard} pięciominutówek nasłuchu`;
+    return `<div style="grid-row:1;grid-column:${h+2};position:relative;height:100%" title="${tip}">
+      ${v ? `<div style="position:absolute;left:0;right:0;bottom:0;height:${pct(v)};background:var(--accent);border-radius:3px 3px 0 0"></div>` : ""}</div>`;
+  }).join("");
+  return `<div style="${cols};height:150px;margin-top:14px">
+      <div style="grid-row:1;grid-column:1;position:relative">${labels}</div>
+      <div style="grid-row:1;grid-column:2 / -1;position:relative">${lines}</div>
+      ${bars}</div>
+    <div style="${cols};margin-top:4px"><span></span>${[...Array(24).keys()].map(h => `<span class="hh">${h}</span>`).join("")}</div>
+    <div class="muted" style="font-size:12px;margin-top:6px">Odczyty na pełną godzinę nasłuchu${grid.length > 1 ? ", średnio ze wszystkich dni" : ""} ·
+      <i style="display:inline-block;width:14px;height:10px;vertical-align:middle;background:repeating-linear-gradient(135deg,var(--line) 0 2px,transparent 2px 6px)"></i> bez nasłuchu</div>`;
 }
 
 function columns(values, labels, tip){
@@ -1384,7 +1426,11 @@ function histDetails(){
       · pierwszy raz ${fmtTime(d.first)}</div>`;
   const bar = `<div class="cardbar"><button class="btn-sm btn-danger" data-act="hist-delete" ${name}>Usuń historię</button></div></div>`;
   if (!histDev || histDev.mac !== histMac) return head + `<div class="empty">ładowanie…</div>` + bar;
-  return head + title3("Kiedy jest obecne") + hourGrid(histDev.grid) +
+  return head +
+    title3("Kiedy jest") + `<div class="sub" style="margin:-6px 0 10px">W ilu pięciominutówkach każdej godziny było słyszane; skala wspólna dla wszystkich urządzeń.</div>` +
+    hourGrid(histDev.grid) +
+    title3("Kiedy jest aktywne") + `<div class="sub" style="margin:-6px 0 10px">Ile razy urządzenie było słyszane; dużo = coś przesyła, mało = śpi albo ledwo w zasięgu.</div>` +
+    activityChart(histDev.grid) +
     `<details id="histvisits" ${histVisitsOpen ? "open" : ""} style="margin-top:16px">
       <summary style="cursor:pointer;font-size:15px;font-weight:600">Wizyty (${histDev.visit_count})</summary>
       <div style="max-height:260px;overflow:auto;margin-top:10px"><table><thead><tr>

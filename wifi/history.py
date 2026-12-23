@@ -221,6 +221,13 @@ class Listening:
     def total(self):
         return sum(e - s for s, e in self.rows)
 
+    def hours(self):
+        """Liczba pełnych godzin zegarowych, w których choć chwilę trwał nasłuch."""
+        hours = set()
+        for start, end in self.rows:
+            hours.update(range(start - start % 3600, max(end, start + 1), 3600))  # koniec wyłącznie
+        return len(hours)
+
     def days(self):
         """Liczba dni kalendarzowych z nasłuchem."""
         days = set()
@@ -263,6 +270,9 @@ def devices(con, since, now, recording):
         "SELECT mac, SUM(sum) * 1.0 / SUM(n) AS avg, MIN(min) AS min, MAX(max) AS max "
         "FROM signal WHERE bucket >= ? GROUP BY mac", (since - SIGNAL_BUCKET,))}
     ssids = {r["bssid"]: r["ssid"] for r in con.execute("SELECT bssid, ssid FROM aps")}
+    tails = {}   # do rozpoznania routera pracującego jako klient innej sieci
+    for bssid, ssid in ssids.items():
+        tails.setdefault(bssid[6:14], []).append((bssid, ssid))
     visits = {}
     for v in con.execute("SELECT * FROM visits WHERE end >= ? ORDER BY start", (since,)):
         visits.setdefault(v["mac"], []).append(v)
@@ -295,7 +305,8 @@ def devices(con, since, now, recording):
             "packets": sum(v["packets"] for v in vs), "rate": rate,
             "sig_avg": sig and sig["avg"], "sig_min": sig and sig["min"], "sig_max": sig and sig["max"],
         })
-        out[-1]["kind"] = devtype.guess(out[-1], sum(stays))
+        out[-1]["twin"] = devtype.twin_ap(d["mac"], tails)
+        out[-1]["kind"] = devtype.guess(out[-1], sum(stays), out[-1]["twin"])
     return out
 
 
@@ -321,9 +332,13 @@ def overview(con, since, now, recording):
     hours = {}
     for r in con.execute("SELECT hour, devices FROM surroundings WHERE hour >= ? AND channel = 0", (since,)):
         hours.setdefault(time.localtime(r["hour"]).tm_hour, []).append(r["devices"])
+    # obecność sieci: w ilu godzinach z nasłuchem była słyszana (sygnał sieci jest godzinowy)
+    aps, listened_hours = networks(con, since), heard.hours()
+    for a in aps:
+        a["share"] = min(1, a["hours"] / listened_hours) if listened_hours else None
     return {"now": now, "listened": heard.total(),
             "devices": devices(con, since, now, recording),
-            "channels": channels, "aps": networks(con, since),
+            "channels": channels, "aps": aps,
             "hours": [_mean(hours.get(h, [])) for h in range(24)]}
 
 
@@ -332,23 +347,26 @@ def details(con, mac, since, now):
         "SELECT start, end, packets, detections, bssid FROM visits WHERE mac = ? AND end >= ? ORDER BY start",
         (mac, since))]
     heard = Listening(con, since, now)
+    # Mapa godzin z 5-minutowych przedziałów sygnału (niezależna od progu wizyty):
+    # na godzinę [przedziały, w których słyszano urządzenie, przedziały z nasłuchem, odczyty].
     grid = {}
     if heard.rows:
         begin = max(heard.rows[0][0], now - GRID_DAYS * 86400)
-        i = 0
-        for h in range(begin - begin % 3600, now + 1, 3600):
-            while i < len(rows) and rows[i]["end"] < h:
-                i += 1
-            here, j = 0, i
-            while j < len(rows) and rows[j]["start"] < h + 3600:
-                # pojedynczy odczyt ma zerową długość, a jednak urządzenie było
-                a, b = max(rows[j]["start"], h), min(rows[j]["end"], h + 3600)
-                here += max(1, b - a)
-                j += 1
-            t = time.localtime(h)
-            day = grid.setdefault(time.strftime("%Y-%m-%d", t), [[0, 0] for _ in range(24)])
-            day[t.tm_hour][0] += here
-            day[t.tm_hour][1] += heard.covered(h, min(h + 3600, now))
+        begin -= begin % SIGNAL_BUCKET
+        slots = {r["bucket"]: r["n"] for r in con.execute(
+            "SELECT bucket, n FROM signal WHERE mac = ? AND bucket >= ?", (mac, begin))}
+        for b in range(begin, now + 1, SIGNAL_BUCKET):
+            listened = heard.covered(b, min(b + SIGNAL_BUCKET, now)) > 0
+            n = slots.get(b, 0)
+            if not listened and not n:
+                continue
+            t = time.localtime(b)
+            day = grid.setdefault(time.strftime("%Y-%m-%d", t), [[0, 0, 0] for _ in range(24)])
+            cell = day[t.tm_hour]
+            cell[0] += n > 0
+            cell[1] += listened or n > 0   # odczyt dowodzi nasłuchu, nawet tuż przed jego zapisem
+            cell[2] += n
+        grid = dict(sorted(grid.items()))
 
     ssids = {r["bssid"]: r["ssid"] for r in con.execute("SELECT bssid, ssid FROM aps")}
     for r in rows:
