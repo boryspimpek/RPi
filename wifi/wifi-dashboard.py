@@ -1228,6 +1228,7 @@ let histVisitsOpen = false;   // czy lista wizyt w szczegółach jest rozwinięt
 let histSort = "status", histDesc = true;
 const HIST_COLS = [
   ["name","Urządzenie", d => (d.name || "\uffff" + d.mac).toLowerCase()],
+  ["kind","Typ", d => d.kind.type, "Zgadywane z producenta, losowego MAC i zachowania; najedź, by zobaczyć dlaczego"],
   ["status","Widziano", d => (d.now ? 1e12 : 0) + d.last],
   ["ssid","Sieć", d => d.ssid.toLowerCase()],
   ["visits","Wizyty", d => d.visits, "Nowa wizyta zaczyna się po 10 min ciszy"],
@@ -1249,6 +1250,13 @@ const HIST_CELLS = {
   name: d => `<td>${d.name ? esc(d.name) : ""}
         <div class="muted" style="font-size:12px">${esc(d.mac)}${
           d.random ? " · losowy MAC" : d.vendor ? " · " + esc(d.vendor) : ""}</div></td>`,
+  kind: d => {
+    const k = d.kind, pct = p => Math.round(p * 100) + "%";
+    const tip = (k.why.length ? "Wskazówki: " + k.why.join("; ") : "Brak wskazówek") +
+      (k.alt && k.alt[1] >= 0.1 ? `\nAlbo: ${k.alt[0]} (${pct(k.alt[1])})` : "");
+    return `<td style="white-space:nowrap" title="${esc(tip)}">${k.prob === null ? '<span class="muted">nieznany</span>'
+      : esc(k.type) + `<div class="muted" style="font-size:12px">${pct(k.prob)}</div>`}</td>`;
+  },
   status: d => `<td style="white-space:nowrap">${d.now ? '<span class="badge up">● teraz</span>' : fmtTime(d.last)}</td>`,
   ssid: d => `<td>${esc(d.ssid)}</td>`,
   visits: d => `<td>${d.visits}</td>`,

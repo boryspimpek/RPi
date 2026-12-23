@@ -6,6 +6,7 @@ import time
 import unittest
 
 import airodump
+import devtype
 import history
 
 OWN, OTHER = "AA:00:00:00:00:01", "BB:00:00:00:00:02"
@@ -47,6 +48,16 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual((d["gap_avg"], d["gap_max"]), (3000, 3000))
         self.assertEqual((d["share"], d["sig_min"], d["sig_max"]), (0.25, -60, -40))
         self.assertAlmostEqual(d["rate"], (11 + 21) * 60 / 1800)   # odczyty co minutę
+
+    def test_device_type_guess(self):
+        base = {"random": False, "vendor": "", "share": 1.0, "visits": 1, "bssid": OWN,
+                "stay_max": 7200, "packets": 400}
+        plug = devtype.guess({**base, "vendor": "Espressif Inc."}, 7200)
+        passer = devtype.guess({**base, "random": True, "share": 0.0, "bssid": "", "stay_max": 0}, 0)
+        nothing = devtype.guess({**base, "share": None, "visits": 5, "packets": 0}, 0)
+        self.assertEqual((plug["type"], plug["prob"]), (devtype.IOT, devtype.MAX_PROB))
+        self.assertEqual(passer["type"], devtype.PHONE)
+        self.assertEqual((nothing["type"], nothing["prob"]), (devtype.UNKNOWN, None))
 
     def test_rate_skips_single_readings(self):
         with self.db() as con:

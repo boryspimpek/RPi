@@ -12,6 +12,8 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
+import devtype
+
 DATA_DIR = os.environ.get("WIFI_PANEL_DIR") or os.path.expanduser("~/.local/share/wifi-panel")
 VISIT_GAP = int(os.environ.get("WIFI_VISIT_GAP") or 600)  # tyle ciszy kończy wizytę (uśpione telefony milkną)
 LISTEN_GAP = 60           # krótsza przerwa w nasłuchu (restart airodump-ng) się nie liczy
@@ -274,6 +276,7 @@ def devices(con, since, now, recording):
             "packets": sum(v["packets"] for v in vs), "rate": rate,
             "sig_avg": sig and sig["avg"], "sig_min": sig and sig["min"], "sig_max": sig and sig["max"],
         })
+        out[-1]["kind"] = devtype.guess(out[-1], sum(stays))
     return out
 
 
