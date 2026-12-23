@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import devtype
 
 DATA_DIR = os.environ.get("WIFI_PANEL_DIR") or os.path.expanduser("~/.local/share/wifi-panel")
-VISIT_GAP = int(os.environ.get("WIFI_VISIT_GAP") or 600)  # tyle ciszy kończy wizytę (uśpione telefony milkną)
+VISIT_GAP = int(os.environ.get("WIFI_VISIT_GAP") or 900)  # tyle ciszy kończy wizytę (uśpione telefony milkną na 10–13 min)
 LISTEN_GAP = 60           # krótsza przerwa w nasłuchu (restart airodump-ng) się nie liczy
 SIGNAL_BUCKET = 300
 GRID_DAYS = 31            # najwięcej dni na mapie godzin
@@ -221,6 +221,13 @@ class Listening:
     def total(self):
         return sum(e - s for s, e in self.rows)
 
+    def slots(self):
+        """Liczba 5-minutowych przedziałów sygnału, w których choć chwilę trwał nasłuch."""
+        slots = set()
+        for start, end in self.rows:
+            slots.update(range(start - start % SIGNAL_BUCKET, max(end, start + 1), SIGNAL_BUCKET))
+        return len(slots)
+
     def hours(self):
         """Liczba pełnych godzin zegarowych, w których choć chwilę trwał nasłuch."""
         hours = set()
@@ -265,10 +272,12 @@ def _mean(values):
 
 def devices(con, since, now, recording):
     heard = Listening(con, since, now)
-    total, days = heard.total(), heard.days()
+    slots, days = heard.slots(), heard.days()
+    # slots: w ilu 5-minutówkach słyszano urządzenie; obecność = to / 5-minutówki z nasłuchem
+    # (jak mapa „Kiedy jest”, niezależnie od progu wizyty)
     signal = {r["mac"]: r for r in con.execute(
-        "SELECT mac, SUM(sum) * 1.0 / SUM(n) AS avg, MIN(min) AS min, MAX(max) AS max "
-        "FROM signal WHERE bucket >= ? GROUP BY mac", (since - SIGNAL_BUCKET,))}
+        "SELECT mac, SUM(sum) * 1.0 / SUM(n) AS avg, MIN(min) AS min, MAX(max) AS max, COUNT(*) AS slots "
+        "FROM signal WHERE bucket > ? GROUP BY mac", (since - SIGNAL_BUCKET,))}
     ssids = {r["bssid"]: r["ssid"] for r in con.execute("SELECT bssid, ssid FROM aps")}
     tails = {}   # do rozpoznania routera pracującego jako klient innej sieci
     for bssid, ssid in ssids.items():
@@ -286,7 +295,6 @@ def devices(con, since, now, recording):
         # Przerwa liczy się tylko, gdy przez cały ten czas trwał nasłuch.
         gaps = [b["start"] - a["end"] for a, b in zip(vs, vs[1:])
                 if heard.covered(a["end"], b["start"]) >= b["start"] - a["end"] - LISTEN_GAP]
-        present = sum(heard.covered(v["start"], v["end"]) for v in vs)
         # odczyty na minutę z wizyt trwających co najmniej minutę (jak w szczegółach)
         long = [v for v in vs if v["end"] - v["start"] >= 60]
         rate = (sum(v["detections"] for v in long) * 60 / sum(v["end"] - v["start"] for v in long)
@@ -301,7 +309,7 @@ def devices(con, since, now, recording):
             "visits": len(vs), "per_day": len(vs) / days if days else None,
             "stay_avg": _mean(stays), "stay_max": max(stays),
             "gap_avg": _mean(gaps), "gap_max": max(gaps, default=None),
-            "share": min(1, present / total) if total else None,
+            "share": min(1, sig["slots"] / slots) if slots and sig else (0 if slots else None),
             "packets": sum(v["packets"] for v in vs), "rate": rate,
             "sig_avg": sig and sig["avg"], "sig_min": sig and sig["min"], "sig_max": sig and sig["max"],
         })

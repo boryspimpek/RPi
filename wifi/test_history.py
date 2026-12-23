@@ -47,7 +47,8 @@ class HistoryTest(unittest.TestCase):
             d = self.device(con, T0 + 7200)
         self.assertEqual((d["visits"], d["stay_avg"], d["stay_max"]), (2, 900, 1200))
         self.assertEqual((d["gap_avg"], d["gap_max"]), (3000, 3000))
-        self.assertEqual((d["share"], d["sig_min"], d["sig_max"]), (0.25, -60, -40))
+        # słyszane w 3 + 5 z 24 pięciominutówek nasłuchu
+        self.assertEqual((d["share"], d["sig_min"], d["sig_max"]), (8 / 24, -60, -40))
         self.assertAlmostEqual(d["rate"], (11 + 21) * 60 / 1800)   # odczyty co minutę
 
     def test_device_type_guess(self):
