@@ -256,6 +256,10 @@ def devices(con, since, now, recording):
         gaps = [b["start"] - a["end"] for a, b in zip(vs, vs[1:])
                 if heard.covered(a["end"], b["start"]) >= b["start"] - a["end"] - LISTEN_GAP]
         present = sum(heard.covered(v["start"], v["end"]) for v in vs)
+        # odczyty na minutę z wizyt trwających co najmniej minutę (jak w szczegółach)
+        long = [v for v in vs if v["end"] - v["start"] >= 60]
+        rate = (sum(v["detections"] for v in long) * 60 / sum(v["end"] - v["start"] for v in long)
+                if long else None)
         sig = signal.get(d["mac"])
         name, random = vendor(d["mac"])
         out.append({
@@ -267,7 +271,7 @@ def devices(con, since, now, recording):
             "stay_avg": _mean(stays), "stay_max": max(stays),
             "gap_avg": _mean(gaps), "gap_max": max(gaps, default=None),
             "share": min(1, present / total) if total else None,
-            "packets": sum(v["packets"] for v in vs),
+            "packets": sum(v["packets"] for v in vs), "rate": rate,
             "sig_avg": sig and sig["avg"], "sig_min": sig and sig["min"], "sig_max": sig and sig["max"],
         })
     return out
@@ -287,20 +291,6 @@ def networks(con, since):
     return out
 
 
-def network_signal(con, bssid, since):
-    step = 3600
-    rows = [list(r) for r in con.execute(
-        "SELECT hour, sum * 1.0 / n, min, max FROM ap_signal WHERE bssid = ? AND hour >= ? ORDER BY hour",
-        (bssid, since - step))]
-    if len(rows) > 400:          # długi okres: średnie dobowe
-        step, days = 86400, {}
-        for t, avg, low, high in rows:
-            days.setdefault(t - t % step, []).append((avg, low, high))
-        rows = [[t, _mean([v[0] for v in d]), min(v[1] for v in d), max(v[2] for v in d)]
-                for t, d in days.items()]
-    return {"bssid": bssid, "signal": rows, "signal_step": step}
-
-
 def overview(con, since, now, recording):
     heard = Listening(con, since, now)
     channels = [dict(r) for r in con.execute(
@@ -317,7 +307,7 @@ def overview(con, since, now, recording):
 
 def details(con, mac, since, now):
     rows = [dict(r) for r in con.execute(
-        "SELECT start, end, packets, bssid FROM visits WHERE mac = ? AND end >= ? ORDER BY start",
+        "SELECT start, end, packets, detections, bssid FROM visits WHERE mac = ? AND end >= ? ORDER BY start",
         (mac, since))]
     heard = Listening(con, since, now)
     grid = {}
@@ -341,13 +331,5 @@ def details(con, mac, since, now):
     ssids = {r["bssid"]: r["ssid"] for r in con.execute("SELECT bssid, ssid FROM aps")}
     for r in rows:
         r["ssid"] = ssids.get(r.pop("bssid"), "")
-    # najwyżej ok. 300 punktów na wykresie
-    step = max(SIGNAL_BUCKET, (now - since) // 300)
-    if rows:
-        step = max(SIGNAL_BUCKET, (now - max(since, rows[0]["start"])) // 300)
-    signal = [list(r) for r in con.execute(
-        "SELECT bucket / :s * :s AS t, SUM(sum) * 1.0 / SUM(n), MIN(min), MAX(max) FROM signal "
-        "WHERE mac = :m AND bucket >= :a GROUP BY t ORDER BY t", {"s": step, "m": mac, "a": since})]
     return {"mac": mac, "visits": rows[::-1][:50], "visit_count": len(rows),
-            "grid": [{"day": d, "hours": h} for d, h in grid.items()],
-            "signal": signal, "signal_step": step}
+            "grid": [{"day": d, "hours": h} for d, h in grid.items()]}

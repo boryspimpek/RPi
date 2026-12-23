@@ -46,6 +46,13 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual((d["visits"], d["stay_avg"], d["stay_max"]), (2, 900, 1200))
         self.assertEqual((d["gap_avg"], d["gap_max"]), (3000, 3000))
         self.assertEqual((d["share"], d["sig_min"], d["sig_max"]), (0.25, -60, -40))
+        self.assertAlmostEqual(d["rate"], (11 + 21) * 60 / 1800)   # odczyty co minutę
+
+    def test_rate_skips_single_readings(self):
+        with self.db() as con:
+            history.record(con, [reading(T0)])
+            d = self.device(con, T0 + 60)
+        self.assertIsNone(d["rate"])
 
     def test_listening_gap_is_not_absence(self):
         with self.db() as con:
@@ -105,12 +112,10 @@ class HistoryTest(unittest.TestCase):
                 ap(router, "Sasiad"), ap(router, "", T0 + 60, -80), ap(twin, "Dom"), ap(OWN, "Dom"),
                 ap("DA:00:00:00:00:01", "Anna"), ap("AC:22:05:00:00:03", "iPhone Anny")])
             nets = {n["bssid"]: n for n in history.networks(con, 0)}
-            signal = history.network_signal(con, router, 0)["signal"]
             columns = [c[1] for c in con.execute("PRAGMA table_info(aps)")]
         self.assertEqual(set(nets), {router, twin, OWN,          # także hotspoty telefonów
                                      "DA:00:00:00:00:01", "AC:22:05:00:00:03"})
         self.assertEqual((nets[router]["ssid"], nets[router]["signal"]), ("Sasiad", -75))
-        self.assertEqual(signal, [[T0, -75, -80, -70]])
         self.assertNotIn("clients", columns)
 
     def test_delete_and_clear(self):
