@@ -1,6 +1,7 @@
 """Testy: python3 -m unittest test_history (z katalogu wifi/)."""
 
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -58,6 +59,19 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual((plug["type"], plug["prob"]), (devtype.IOT, devtype.MAX_PROB))
         self.assertEqual(passer["type"], devtype.PHONE)
         self.assertEqual((nothing["type"], nothing["prob"]), (devtype.UNKNOWN, None))
+
+    def test_snapshot_is_full_copy(self):
+        with self.db() as con:
+            history.record(con, [reading(T0), reading(T0 + 60)])
+        data = history.snapshot(self.path)
+        copy = os.path.join(self.tmp.name, "copy.db")
+        with open(copy, "wb") as f:
+            f.write(data)
+        con = sqlite3.connect(copy)
+        try:
+            self.assertEqual(con.execute("SELECT mac, detections FROM visits").fetchall(), [(PHONE, 2)])
+        finally:
+            con.close()
 
     def test_rate_skips_single_readings(self):
         with self.db() as con:

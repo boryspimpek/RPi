@@ -16,8 +16,6 @@ Panel jest dostępny tylko lokalnie (127.0.0.1): z samego Pi lub przez tunel SSH
 import argparse
 import json
 import os
-import csv
-import io
 import re
 import signal
 import sys
@@ -672,27 +670,6 @@ def history_since(query, now):
     return now - int(days) * 86400 if re.fullmatch(r"[1-9][0-9]{0,3}", days) else 0
 
 
-def history_csv(since, now):
-    out = io.StringIO()
-    w = csv.writer(out)
-    w.writerow(["MAC", "Nazwa", "Producent", "Sieć", "Od", "Do", "Minuty", "Odczyty", "Pakiety"])
-
-    def stamp(t):
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
-
-    def text(v):  # arkusz nie może potraktować nazwy jak formuły
-        return "'" + v if v[:1] in ("=", "+", "-", "@") else v
-
-    with history.connect() as con:
-        for r in con.execute(
-                "SELECT v.*, d.name, n.ssid FROM visits v JOIN devices d USING (mac) "
-                "LEFT JOIN aps n USING (bssid) WHERE v.end >= ? ORDER BY v.start", (since,)):
-            w.writerow([r["mac"], text(r["name"]), history.vendor(r["mac"])[0], text(r["ssid"] or ""),
-                        stamp(r["start"]), stamp(r["end"]), round((r["end"] - r["start"]) / 60, 1),
-                        r["detections"], r["packets"]])
-    return "\ufeff" + out.getvalue()  # BOM: polskie znaki w Excelu
-
-
 def act_history(body):
     action, mac = body.get("action", ""), str(body.get("mac") or "")
     with history.connect() as con:
@@ -1292,7 +1269,7 @@ function devTable(list, where){
 }
 
 function histTable(){
-  return `<div class="tscroll">${devTable(hist.devices, "dev")}</div>`;
+  return `<div class="tscroll">${devTable(histShownDevices(), "dev")}</div>`;
 }
 
 // Sieci z historii w układzie podglądu, każdą można rozwinąć na jej urządzenia.
@@ -1302,6 +1279,14 @@ let apFilterSig = -100, apFilterHours = 0;
 function netVisible(a){
   return (apFilterSig <= -100 || (a.signal_max !== null && a.signal_max >= apFilterSig))
       && a.hours >= apFilterHours;
+}
+// Gdy filtr sieci jest ustawiony, lista urządzeń pokazuje tylko klientów sieci, które go przeszły
+// (urządzenia niepołączone z żadną siecią wtedy znikają).
+const netFilterOn = () => apFilterSig > -100 || apFilterHours > 0;
+function histShownDevices(){
+  if (!netFilterOn()) return hist.devices;
+  const nets = new Set(hist.aps.filter(netVisible).map(a => a.bssid));
+  return hist.devices.filter(d => nets.has(d.bssid));
 }
 function updateNetFilterLabels(){
   const sig = document.getElementById("netsiglab");
@@ -1360,20 +1345,24 @@ function histNetRows(all, dbm){
     }).join("") + `</tbody></table></div>`;
 }
 
-// Godzina × dzień; nasycenie = część nasłuchu z obecnością, kreski = brak nasłuchu.
+// Godzina × dzień; kolor od niebieskiego (krótko) do czerwonego (cała godzina), kreski = brak nasłuchu.
+const heat = p => `hsl(${Math.round(220 * (1 - p))} 80% 52%)`;
 function hourGrid(grid){
   const cell = (here, heard, label) => {
     if (!heard) return `<i class="hg off" title="${label}: bez nasłuchu"></i>`;
     const p = Math.min(1, here/heard);
     return `<i class="hg" title="${label}: ${here ? "obecne przez "+Math.max(1,Math.round(p*100))+"% nasłuchu" : "nieobecne"}"
-      style="${here ? `background:color-mix(in srgb, var(--accent) ${Math.round(25+75*p)}%, var(--panel2))` : ""}"></i>`;
+      style="${here ? `background:${heat(p)}` : ""}"></i>`;
   };
   const rows = grid.map(g => `<span class="hl">${g.day.slice(8)}.${g.day.slice(5,7)}</span>` +
     g.hours.map(([a,b],h) => cell(a, b, `${g.day}, ${h}:00–${h+1}:00`)).join(""));
   const sum = [...Array(24).keys()].map(h => grid.reduce((s,g) => [s[0]+g.hours[h][0], s[1]+g.hours[h][1]], [0,0]));
   return `<div class="hgrid"><span></span>${[...Array(24).keys()].map(h => `<span class="hh">${h}</span>`).join("")}
     ${rows.join("")}<span class="hl"><b>razem</b></span>${sum.map(([a,b],h) => cell(a, b, `Łącznie ${h}:00–${h+1}:00`)).join("")}</div>
-    <div class="muted" style="font-size:12px;margin-top:8px">Im jaśniejszy niebieski, tym dłużej obecne ·
+    <div class="muted" style="font-size:12px;margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      obecne przez część godziny
+      <i style="display:inline-block;width:90px;height:10px;border-radius:3px;background:linear-gradient(90deg,${
+        [0, .25, .5, .75, 1].map(heat).join(",")})"></i> całą godzinę ·
       <i class="hg" style="display:inline-block;width:14px;vertical-align:middle"></i> nieobecne ·
       <i class="hg off" style="display:inline-block;width:14px;vertical-align:middle"></i> bez nasłuchu</div>`;
 }
@@ -1405,7 +1394,7 @@ function histDetails(){
       <td>${fmtDur(v.end-v.start)}</td><td>${esc(v.ssid)}</td><td>${v.packets}</td>
       <td>${num1(v.end - v.start >= 60 ? v.detections * 60 / (v.end - v.start) : null)}</td></tr>`).join("") +
     `</tbody></table></div>` +
-    (histDev.visit_count > histDev.visits.length ? `<div class="muted" style="font-size:12px">Ostatnie ${histDev.visits.length}; wszystkie są w eksporcie CSV.</div>` : "") +
+    (histDev.visit_count > histDev.visits.length ? `<div class="muted" style="font-size:12px">Ostatnie ${histDev.visits.length}; wszystkie są w pobranej bazie.</div>` : "") +
     `</details>` + bar;
 }
 
@@ -1414,7 +1403,7 @@ function historyPanel(){
       hist ? "Nasłuch w tym okresie: " + fmtDur(hist.listened) : ""}</span>` +
     [["1","Dzień"],["7","7 dni"],["30","30 dni"],["all","Wszystko"]].map(([v,l]) =>
       `<button data-hdays="${v}" style="${v===histDays?'border-color:var(--accent);color:var(--accent)':''}">${l}</button>`).join("") +
-    `<a href="/api/history.csv?days=${histDays}" download><button>Eksport CSV</button></a></div>`;
+    `<a href="/api/history.db" download><button title="Spójna kopia całej bazy SQLite (wszystkie dni, niezależnie od wybranego okresu)">Pobierz bazę</button></a></div>`;
   if (!hist) return bar + `<div class="empty">${histError ? "Nie udało się wczytać historii." : "ładowanie…"}</div>`;
   if (!hist.devices.length && !hist.listened)
     return bar + `<div class="empty">Brak danych z tego okresu. Zapis włączysz w zakładce Monitor.</div>`;
@@ -1423,7 +1412,8 @@ function historyPanel(){
   return bar +
     (nets ? `<section class="hsec"><h3>📡 Sieci w okolicy</h3>${nets}</section>` : "") +
     (hist.devices.length
-      ? `<section class="hsec"><h3>📱 Urządzenia<span class="count">${hist.devices.length}</span></h3>${histTable()}</section>`
+      ? `<section class="hsec"><h3>📱 Urządzenia<span class="count">${netFilterOn()
+          ? `${histShownDevices().length} z ${hist.devices.length} · tylko klienci sieci z filtra` : hist.devices.length}</span></h3>${histTable()}</section>`
       : `<div class="empty">Na razie żadne urządzenie nie nadawało.</div>`) +
     `<div class="grid" style="margin-top:18px">
       <div class="card"><h2>Okolica: urządzenia</h2><div class="sub">Średnia liczba urządzeń w okolicy o danej godzinie</div>
@@ -1757,10 +1747,11 @@ class Handler(BaseHTTPRequestHandler):
             pass  # klient rozłączył się w trakcie — nic nie logujemy
 
     def _send(self, body, ctype, headers=None):
-        data = body.encode("utf-8")
+        binary = isinstance(body, bytes)
+        data = body if binary else body.encode("utf-8")
         try:
             self.send_response(200)
-            self.send_header("Content-Type", ctype + "; charset=utf-8")
+            self.send_header("Content-Type", ctype if binary else ctype + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
@@ -1811,13 +1802,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(400, "nieznany log")
                 return
             self._send(json.dumps(read_log(name)), "application/json")
-        elif parsed.path in ("/api/history", "/api/history/device", "/api/history.csv"):
+        elif parsed.path == "/api/history.db":
+            name = time.strftime("historia-wifi-%Y-%m-%d.db")
+            self._send(history.snapshot(), "application/vnd.sqlite3",
+                       {"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+        elif parsed.path in ("/api/history", "/api/history/device"):
             q, now = parse_qs(parsed.query), int(time.time())
             since = history_since(q, now)
-            if parsed.path.endswith(".csv"):
-                self._send(history_csv(since, now), "text/csv",
-                           {"Content-Disposition": 'attachment; filename="historia-wifi.csv"'})
-                return
             with history.connect() as con:
                 if parsed.path.endswith("device"):
                     data = history.details(con, (q.get("mac") or [""])[0], since, now)

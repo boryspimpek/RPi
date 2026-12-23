@@ -9,6 +9,7 @@ Wszystkie czasy to sekundy epoki (UTC); na godziny lokalne przelicza odczyt.
 import bisect
 import os
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 
@@ -65,6 +66,24 @@ def connect(path=None):
             yield con
     finally:
         con.close()
+
+
+def snapshot(path=None):
+    """Spójna kopia całej bazy jako bajty (backup SQLite: także to, co jeszcze w pliku WAL)."""
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=".db", dir=DATA_DIR)   # 0600, obok bazy
+    os.close(fd)
+    try:
+        with connect(path) as con:
+            dst = sqlite3.connect(tmp)
+            try:
+                con.backup(dst)
+            finally:
+                dst.close()
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
+        os.unlink(tmp)
 
 
 # ---- zapis ----
