@@ -39,6 +39,8 @@ ROUTER_DIR = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 IW = "/usr/sbin/iw" if os.path.exists("/usr/sbin/iw") else "iw"
 LEASES = "/var/lib/misc/dnsmasq.leases"
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC_TYPES = {".js": "text/javascript", ".css": "text/css"}
 LOG_FILES = {
     "hostapd": os.path.join(ROUTER_DIR, "logs", "hostapd.log"),
     "dnsmasq": os.path.join(ROUTER_DIR, "logs", "dnsmasq.log"),
@@ -874,7 +876,16 @@ PAGE = r"""<!DOCTYPE html>
            white-space:pre-wrap; cursor:pointer; }
   #toast.show { opacity:1; pointer-events:auto; }
   #toast.ok { border-color:#15502f; } #toast.err { border-color:#5a1f1f; }
+  #view3d { display:none; height:calc(100vh - 172px); min-height:420px; margin:0 24px 24px;
+            border:1px solid var(--line); border-radius:14px; overflow:hidden; }
+  #view3d.active { display:block; }
+  #view3d:fullscreen { margin:0; border:none; border-radius:0; height:100vh; }
+  body.is3d main { padding-bottom:12px; max-width:none; }
+  @media (max-width:760px) { #view3d { margin:0 8px 8px; height:calc(100vh - 130px); } }
 </style>
+<script type="importmap">
+{"imports": {"three": "/static/three/three.module.js", "three/addons/": "/static/three/addons/"}}
+</script>
 </head>
 <body>
 <header>
@@ -889,9 +900,10 @@ PAGE = r"""<!DOCTYPE html>
   <div class="tabs" id="tabs"></div>
   <div id="views"></div>
 </main>
+<div id="view3d"></div>
 <div id="toast"></div>
 <script>
-let active = "overview";
+let active = location.hash.slice(1) || "overview";   // #map3d itp. otwiera od razu zakładkę
 let showPass = false;
 let lastData = null;
 const history = {};        // iface -> [signal_val, ...]
@@ -1640,6 +1652,7 @@ function render(data){
   tabs.push({id:"scan", label:"Skaner sieci"});
   tabs.push({id:"monitor", label:"Monitor" + (data.monitor && data.monitor.listening ? " ●" : "")});
   tabs.push({id:"history", label:"Historia" + (data.monitor && data.monitor.rec ? " ●" : "")});
+  tabs.push({id:"map3d", label:"Mapa 3D"});
   tabs.push({id:"logs", label:"Logi"});
   tabs.push({id:"saved", label:"Zapisane sieci"});
   if (!tabs.find(t => t.id === active)) active = "overview";
@@ -1664,7 +1677,7 @@ function render(data){
   document.getElementById("views").innerHTML = views;
 
   document.querySelectorAll(".tab").forEach(el =>
-    el.onclick = () => { active = el.dataset.tab; render(lastData); });
+    el.onclick = () => { active = el.dataset.tab; window.history.replaceState(null, "", "#" + active); render(lastData); });
   const tp = document.getElementById("toggle-pass");
   if (tp) tp.onclick = () => { showPass = !showPass; render(lastData); };
   document.querySelectorAll(".scan-if").forEach(el =>
@@ -1682,11 +1695,26 @@ function render(data){
   document.querySelectorAll("[data-apall]").forEach(el => el.onclick = () => {
     apAll = !apAll; apOpen.clear(); render(lastData); });
   if (active === "history") { drawHistory(); if (Date.now() - histLoaded > 5000) loadHistory(); }
+  show3d(active === "map3d");
   document.querySelectorAll("[data-log]").forEach(el =>
     el.onclick = () => { logName = el.dataset.log; logText = ""; render(lastData); loadLog(); });
   const lr = document.getElementById("log-refresh");
   if (lr) lr.onclick = loadLog;
   if (active === "logs") loadLog();
+}
+
+// Mapa 3D żyje poza #views, bo render() co odświeżenie podmienia całe #views.
+// Moduł (Three.js) ładujemy dopiero przy pierwszym wejściu w zakładkę.
+let map3d = null, map3dLoading = null;
+function show3d(on){
+  const box = document.getElementById("view3d");
+  box.classList.toggle("active", on);
+  document.body.classList.toggle("is3d", on);
+  if (!on) { if (map3d) map3d.hide(); return; }
+  if (map3d) { map3d.show(box); return; }
+  if (!map3dLoading) map3dLoading = import("/static/map3d.js")
+    .then(m => { map3d = m; if (active === "map3d") m.show(box); })
+    .catch(e => { map3dLoading = null; box.textContent = "Nie udało się wczytać mapy 3D: " + e; });
 }
 
 async function refresh(){
@@ -1695,9 +1723,11 @@ async function refresh(){
     const data = await r.json();
     // Na skanerze/logach nie przerysowuj całości (skaner: hasło pod palcami;
     // logi: skok przewijania). Log odświeżamy osobno, bez reset scrolla.
-    if (active === "scan") { lastData = data; }
+    if (!lastData) render(data);                       // pierwsze wczytanie rysuje zawsze
+    else if (active === "scan") { lastData = data; }
     else if (active === "logs") { lastData = data; loadLog(); }
     else if (active === "history") { lastData = data; if (Date.now() - histLoaded > 30000) loadHistory(); }
+    else if (active === "map3d") { lastData = data; }   // mapa sama odświeża swoje dane
     else render(data);
     document.getElementById("dot").classList.remove("stale");
     document.getElementById("stamp").textContent =
@@ -1740,6 +1770,28 @@ class Handler(BaseHTTPRequestHandler):
             # skończyliśmy wysyłać — nieszkodliwe, ignorujemy.
             pass
 
+    def _send_static(self, rel):
+        """Plik z katalogu static/ (Three.js, mapa 3D) — nic spoza niego."""
+        path = os.path.realpath(os.path.join(STATIC_DIR, rel))
+        ctype = STATIC_TYPES.get(os.path.splitext(path)[1])
+        if not path.startswith(os.path.realpath(STATIC_DIR) + os.sep) or not ctype or not os.path.isfile(path):
+            self.send_error(404)
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            # Three.js ma ~2 MB, a przez hotspot to czuć — niech przeglądarka trzyma go godzinę;
+            # własne pliki zawsze świeże, żeby poprawki było widać od razu
+            three = path.startswith(os.path.join(os.path.realpath(STATIC_DIR), "three") + os.sep)
+            self.send_header("Cache-Control", "max-age=3600" if three else "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/data":
@@ -1775,6 +1827,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(data), "application/json")
         elif parsed.path in ("/", "/index.html"):
             self._send(PAGE, "text/html")
+        elif parsed.path.startswith("/static/"):
+            self._send_static(parsed.path[len("/static/"):])
         else:
             self.send_error(404)
 
