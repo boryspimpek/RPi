@@ -108,9 +108,10 @@ def record(con, readings):
         visit = con.execute("SELECT id, end FROM visits WHERE mac = ? ORDER BY end DESC LIMIT 1",
                             (mac,)).fetchone()
         if visit and t - visit["end"] <= VISIT_GAP:
-            con.execute("UPDATE visits SET end = MAX(end, ?), bssid = ?, "
+            # odczyt bez połączenia (telefon tylko szuka sieci) nie kasuje zapamiętanej sieci
+            con.execute("UPDATE visits SET end = MAX(end, ?), bssid = CASE WHEN ? = '' THEN bssid ELSE ? END, "
                         "detections = detections + 1, packets = packets + ? WHERE id = ?",
-                        (t, r["bssid"], r["packets"], visit["id"]))
+                        (t, r["bssid"], r["bssid"], r["packets"], visit["id"]))
         else:
             con.execute("INSERT INTO visits (mac, bssid, start, end, detections, packets) "
                         "VALUES (?, ?, ?, ?, 1, ?)", (mac, r["bssid"], t, t, r["packets"]))
@@ -292,6 +293,8 @@ def devices(con, since, now, recording):
         if not vs:
             continue
         stays = [v["end"] - v["start"] for v in vs]
+        # sieć = ostatnia znana; wizyta bez połączenia (tylko szukał sieci) jej nie zmienia
+        bssid = next((v["bssid"] for v in reversed(vs) if v["bssid"]), "")
         # Przerwa liczy się tylko, gdy przez cały ten czas trwał nasłuch.
         gaps = [b["start"] - a["end"] for a, b in zip(vs, vs[1:])
                 if heard.covered(a["end"], b["start"]) >= b["start"] - a["end"] - LISTEN_GAP]
@@ -303,7 +306,7 @@ def devices(con, since, now, recording):
         name, random = vendor(d["mac"])
         out.append({
             "mac": d["mac"], "name": d["name"], "vendor": name, "random": random,
-            "ssid": ssids.get(vs[-1]["bssid"], ""), "bssid": vs[-1]["bssid"],
+            "ssid": ssids.get(bssid, ""), "bssid": bssid,
             "now": recording and now - vs[-1]["end"] <= VISIT_GAP,
             "first": d["first_seen"], "last": d["last_seen"],
             "visits": len(vs), "per_day": len(vs) / days if days else None,

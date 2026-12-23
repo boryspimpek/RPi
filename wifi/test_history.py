@@ -102,6 +102,15 @@ class HistoryTest(unittest.TestCase):
                                 {"bssid": "30:00:00:00:00:86", "ssid": "DIRECT-00-HP Drukarka"})
         self.assertEqual(printer["type"], devtype.PRINTER)   # Wi-Fi Direct to nie router
 
+    def test_probe_does_not_erase_network(self):
+        with self.db() as con:
+            history.record(con, [reading(T0), reading(T0 + 60, bssid="")])        # ta sama wizyta
+            kept = con.execute("SELECT bssid FROM visits").fetchone()[0]
+            history.record(con, [reading(T0 + 3 * GAP, bssid="")])               # nowa wizyta bez sieci
+            d = self.device(con, T0 + 3 * GAP)
+        self.assertEqual(kept, OWN)
+        self.assertEqual(d["bssid"], OWN)        # urządzenie zostaje przy ostatniej znanej sieci
+
     def test_rate_skips_single_readings(self):
         with self.db() as con:
             history.record(con, [reading(T0)])
